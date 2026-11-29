@@ -4,7 +4,7 @@ Tags: crypto, cryptocurrency, usdt, bitcoin, easy digital downloads
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.0.2
+Stable tag: 1.0.3
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -92,6 +92,9 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with Orboni's notes.
 
 == Changelog ==
+
+= 1.0.3 =
+* When the money that paid an order left the chain and the buyer then pays another payment page of that order, that payment completes the order. 1.0.2 added a note to send it back.
 
 = 1.0.2 =
 * When the order, its transaction or its items could not be updated, the payment is tried again for about three days: by the webhook, the buyer's return or a scheduled check. Before, that update could be lost.

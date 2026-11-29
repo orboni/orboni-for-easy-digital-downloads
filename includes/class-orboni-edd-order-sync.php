@@ -617,6 +617,10 @@ class Orboni_EDD_Order_Sync
      */
     private static function pay($order_id, array $session)
     {
+        if (self::paid_by($order_id) !== '') {
+            // In place of another page, whose money is gone: with only the step saved, this one would look like a second payment.
+            self::keep($order_id, self::META_PAID_BY, (string) $session['id']);
+        }
         self::keep($order_id, self::META_STEP, self::PAYING);
         self::keep($order_id, self::META_PAID_BY, (string) $session['id']);
         edd_insert_payment_note($order_id, self::paid_note($session));
@@ -854,6 +858,20 @@ class Orboni_EDD_Order_Sync
         $status = (string) $order->status;
         $step = self::step($order, $paid_by);
 
+        if ($id !== $paid_by && $paid_here && $new) {
+            if ($step === self::REVERSING) {
+                throw new RuntimeException('Its first payment, which left the chain, is still being taken back.');
+            }
+            if ($step === self::REVERSED_STEP && $status === 'on_hold' && self::recorded($order_id, $paid_by)) {
+                // The money that paid it first is gone: this pays it now.
+                if (self::complete($order, $session)) {
+                    self::set_state($order_id, $session);
+                }
+
+                return;
+            }
+        }
+
         // Paid by another page or, while this payment could not be recorded, through another gateway.
         if ($id !== $paid_by
             || ($step === self::PAYING && Orboni_EDD_Gateway::is_paid_status($status) && ! self::recorded($order_id, $id)
@@ -896,11 +914,11 @@ class Orboni_EDD_Order_Sync
             }
         } elseif ($grant) {
             if ($step !== self::PAYING) {
-                edd_insert_payment_note($order_id, sprintf(
+                edd_insert_payment_note($order_id, self::recorded($order_id, $id) ? sprintf(
                     /* translators: %s: Orboni session id */
                     __('Orboni shows session %s paid in full again: the order is completed again.', 'orboni-for-easy-digital-downloads'),
                     $id
-                ));
+                ) : self::paid_note($session));
             }
             self::keep($order_id, self::META_STEP, self::PAYING);
             self::grant($order_id, $session);
