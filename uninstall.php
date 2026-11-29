@@ -12,10 +12,14 @@ if (is_array($orboni_edd_settings)) {
     if (isset($orboni_edd_settings['gateways']) && is_array($orboni_edd_settings['gateways'])) {
         unset($orboni_edd_settings['gateways']['orboni']);
     }
+    if (($orboni_edd_settings['default_gateway'] ?? '') === 'orboni') {
+        unset($orboni_edd_settings['default_gateway']);
+    }
     update_option('edd_settings', $orboni_edd_settings);
 }
 
 if (function_exists('as_unschedule_all_actions')) {
-    as_unschedule_all_actions('orboni_edd_check_order', [], 'orboni');
+    // By the hook alone: with a group and no arguments only checks without arguments would go.
+    as_unschedule_all_actions('orboni_edd_check_order');
 }
 wp_unschedule_hook('orboni_edd_check_order');

@@ -12,21 +12,38 @@ defined('ABSPATH') || exit;
  * first, twice or out of order.
  *
  * - complete + paid → Completed (the receipt is emailed, the files unlock);
- * - on its way (processing) → Processing;
+ * - on its way (processing) → Processing, and back to Pending if that
+ *   payment is gone;
  * - short of the amount (partially_paid) or held for the merchant's review
  *   (held) → On Hold, with what happened;
  * - expired with nothing paid → Abandoned, if it is still the order's own
- *   session and the order still waits; the buyer can take it up again;
+ *   session and the order still waits for it; the buyer can take it up again;
  * - a completed order is taken back to On Hold only when Orboni says money
- *   that paid it left the chain (`payment_reversed`); nothing else
- *   downgrades it.
+ *   that paid it left the chain: the webhook says it (`payment_reversed`),
+ *   and so does the session (`review_reason`), in case that was lost. Paid
+ *   in full again → Completed again. Nothing else downgrades it.
+ *
+ * Easy Digital Downloads completes an order in steps, does not say when the
+ * database refuses one, and another plugin can stop it in the middle.
+ * {@see META_STEP} keeps how far the order got, so a later call does what is
+ * left and reads it back from the database, and an order that got there is
+ * left to the store's admins.
  */
 class Orboni_EDD_Order_Sync
 {
-    /** What was last applied, "id:status:payment_status": the same state twice adds no second note. */
+    /** What was last applied, by page: "status:payment_status". The same state twice adds no second note. */
     public const META_STATE = '_orboni_state';
 
     public const META_EXPIRES = '_orboni_expires_at';
+
+    /** The session that paid the order. Orders paid before 1.0.2 have it only as their transaction. */
+    public const META_PAID_BY = '_orboni_paid_by';
+
+    /** How far its payment got: PAYING, PAID, REVERSING or REVERSED_STEP. */
+    public const META_STEP = '_orboni_step';
+
+    /** Easy Digital Downloads' purchase actions, which run once, ever: BEGUN, then DONE. */
+    public const META_ACTIONS = '_orboni_actions';
 
     /** The webhook events already taken, so a retry or a replay adds nothing twice. */
     public const META_EVENTS = '_orboni_events';
@@ -37,13 +54,38 @@ class Orboni_EDD_Order_Sync
 
     public const EXTRA = 'checkout.session.extra_received';
 
+    private const PAYING = 'paying';
+
+    private const PAID = 'paid';
+
+    private const REVERSING = 'reversing';
+
+    private const REVERSED_STEP = 'reversed';
+
+    private const BEGUN = 'begun';
+
+    private const DONE = 'done';
+
     /** The scheduled read-back: Action Scheduler where Easy Digital Downloads ships it, WP-Cron otherwise. */
     public const CHECK_HOOK = 'orboni_edd_check_order';
+
+    private const CHECK_GROUP = 'orboni';
 
     /** Minutes after the session is made, then after it expires, that it is read back. */
     private const CHECK_AFTER_CREATED = [10];
 
     private const CHECK_AFTER_EXPIRY = [2, 30, 65];
+
+    /** Minutes after it is paid or taken back: its money may leave the chain, or come back. */
+    private const CHECK_AFTER_PAID = [60, 360, 720, 1440, 2160, 2880];
+
+    /** Minutes, at least, to the next read-back when one could not be done, and the days after the page's end they go on for. */
+    private const CHECK_AGAIN = 15;
+
+    private const CHECK_AGAIN_DAYS = 3;
+
+    /** The order's newest pages that are read: a buyer may have paid an older one. */
+    public const PAGES_READ = 10;
 
     /** Orboni's network keys as people write them; a network added later reads as its key. */
     private const CHAIN_NAMES = [
@@ -53,55 +95,169 @@ class Orboni_EDD_Order_Sync
         'bitcoincash' => 'Bitcoin Cash', 'xrp' => 'XRP Ledger', 'stellar' => 'Stellar',
     ];
 
-    /** Seconds a lock left by a request that died is waited out. */
-    private const LOCK_SECONDS = 60;
-
     public static function register()
     {
         add_action(self::CHECK_HOOK, [self::class, 'check']);
+        add_action('edd_complete_download_purchase', [self::class, 'item_begins'], PHP_INT_MIN, 2);
+        add_action('edd_complete_purchase', [self::class, 'actions_begin'], PHP_INT_MIN);
+        add_action('edd_complete_purchase', [self::class, 'actions_end'], PHP_INT_MAX);
+    }
+
+    public static function item_begins($download_id, $order_id)
+    {
+        self::actions_begin($order_id);
+    }
+
+    /** Easy Digital Downloads' purchase actions begin, for an order this class is completing. */
+    public static function actions_begin($order_id)
+    {
+        if ((string) edd_get_order_meta((int) $order_id, self::META_STEP, true) === self::PAYING
+            && (string) edd_get_order_meta((int) $order_id, self::META_ACTIONS, true) === '') {
+            edd_update_order_meta((int) $order_id, self::META_ACTIONS, self::BEGUN);
+        }
+    }
+
+    public static function actions_end($order_id)
+    {
+        if ((string) edd_get_order_meta((int) $order_id, self::META_ACTIONS, true) === self::BEGUN) {
+            edd_update_order_meta((int) $order_id, self::META_ACTIONS, self::DONE);
+        }
     }
 
     /**
-     * {@see apply()} with the order loaded fresh under a lock: the webhook
-     * and the buyer's return can land in the same second.
+     * The order and its meta as the database has them, past what this
+     * request read before: another may have changed them since.
      *
-     * @param  array<string, mixed>  $session
-     * @return bool|null true applied, false an event already taken, null the order is busy
+     * @return Order|null
+     *
+     * @throws RuntimeException when they could not be read
      */
-    public static function apply_locked($order_id, array $session, $event = '', $event_id = '')
+    private static function fresh($order_id)
+    {
+        global $wpdb;
+
+        // Easy Digital Downloads puts its prefix before the group its class names.
+        wp_cache_delete($order_id, 'edd-orders');
+        wp_cache_delete($order_id, 'edd_order_meta');
+        $order = edd_get_order($order_id);
+        if ($order) {
+            edd_get_order_meta($order_id);
+        }
+        if ((string) $wpdb->last_error !== '') {
+            throw new RuntimeException('The order could not be read.');
+        }
+
+        return $order ? $order : null;
+    }
+
+    /** @return list<string> every session made for the order, the oldest first */
+    public static function sessions($order_id)
+    {
+        $known = edd_get_order_meta((int) $order_id, Orboni_EDD_Gateway::META_SESSIONS, true);
+
+        return is_array($known) ? array_values(array_filter($known, 'is_string')) : [];
+    }
+
+    /** Whether the session is saved with the order, read from the database. */
+    public static function knows($order_id, $session_id)
+    {
+        wp_cache_delete((int) $order_id, 'edd_order_meta');
+
+        return in_array($session_id, self::sessions($order_id), true);
+    }
+
+    /**
+     * One of the order's sessions read back and applied, with the order to
+     * itself: the webhook, the buyer's return and a check can land in the
+     * same second, and a session or an order read before the lock could be
+     * older than what another request has applied. A step that fails is
+     * logged, and a later call goes on from it; the event is taken only
+     * after them all.
+     *
+     * @return array{0: string, 1: array<string, mixed>|null} `applied`,
+     *                                                        `duplicate` (an event already taken) or `none` (no such order); or, to
+     *                                                        be tried again, `busy`, `unavailable` (Orboni did not answer) or
+     *                                                        `failed`. Then the session, when it was read.
+     */
+    public static function sync($order_id, $session_id, $event = '', $event_id = '')
     {
         $order_id = (int) $order_id;
         $lock = 'orboni_edd_lock_'.$order_id;
-        // add_option() inserts or fails: one request at a time holds it.
-        if (! add_option($lock, time(), '', false)) {
-            if ((int) get_option($lock) > time() - self::LOCK_SECONDS) {
-                return null;
-            }
-            update_option($lock, time(), false);
+        if (! Orboni_EDD_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return ['busy', null];
         }
 
+        $session = null;
         try {
-            $order = edd_get_order($order_id);
+            $order = self::fresh($order_id);
             if (! $order) {
-                return false;
+                return ['none', null];
             }
 
+            $taken = edd_get_order_meta($order_id, self::META_EVENTS, true);
+            $taken = is_array($taken) ? $taken : [];
+            if ($event_id !== '' && in_array($event_id, $taken, true)) {
+                return ['duplicate', null];
+            }
+
+            $read = (new Orboni_EDD_Api(Orboni_EDD_Gateway::secret_key()))->get_session($session_id);
+            if (is_wp_error($read)) {
+                Orboni_EDD_Log::error(sprintf('Order %d: could not read session %s: %s', $order_id, $session_id, $read->get_error_message()));
+                self::check_again($order_id);
+
+                return ['unavailable', null];
+            }
+            $session = $read;
+
+            self::apply($order, $session, $event);
+
             if ($event_id !== '') {
-                $taken = edd_get_order_meta($order_id, self::META_EVENTS, true);
-                $taken = is_array($taken) ? $taken : [];
-                if (in_array($event_id, $taken, true)) {
-                    return false;
-                }
                 $taken[] = $event_id;
                 edd_update_order_meta($order_id, self::META_EVENTS, array_slice($taken, -self::EVENTS_KEPT));
             }
 
-            self::apply($order, $session, $event);
+            return ['applied', $session];
+        } catch (Throwable $e) {
+            Orboni_EDD_Log::error(sprintf('Order %d, session %s: %s Tried again later.', $order_id, $session_id, $e->getMessage()));
+            self::check_again($order_id);
 
-            return true;
+            return ['failed', $session];
         } finally {
-            delete_option($lock);
+            Orboni_EDD_Lock::release($lock);
         }
+    }
+
+    /**
+     * The buyer is back: the order's pages, the newest first, as far as the
+     * one with money on it.
+     *
+     * @return bool whether one has
+     */
+    public static function returned($order_id)
+    {
+        foreach (array_reverse(array_slice(self::sessions($order_id), -self::PAGES_READ)) as $id) {
+            [$result, $session] = self::sync($order_id, $id);
+            if ($session !== null && self::has_money($session)) {
+                return true;
+            }
+            if (in_array($result, ['busy', 'unavailable', 'failed'], true)) {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Money arrived, or is on its way, on this session.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    public static function has_money(array $session)
+    {
+        return in_array((string) ($session['payment_status'] ?? ''), ['processing', 'partially_paid', 'held', 'paid'], true);
     }
 
     /**
@@ -110,7 +266,6 @@ class Orboni_EDD_Order_Sync
      */
     public static function schedule($order_id, $expires_at)
     {
-        $order_id = (int) $order_id;
         $times = [];
         foreach (self::CHECK_AFTER_CREATED as $minutes) {
             $times[] = time() + $minutes * MINUTE_IN_SECONDS;
@@ -118,85 +273,241 @@ class Orboni_EDD_Order_Sync
         foreach (self::CHECK_AFTER_EXPIRY as $minutes) {
             $times[] = (int) $expires_at + $minutes * MINUTE_IN_SECONDS;
         }
+        self::schedule_at((int) $order_id, $times);
+    }
 
-        if (function_exists('as_schedule_single_action')) {
-            $args = ['order_id' => $order_id];
-            as_unschedule_all_actions(self::CHECK_HOOK, $args, 'orboni');
-            foreach (array_unique($times) as $time) {
-                as_schedule_single_action($time, self::CHECK_HOOK, $args, 'orboni');
+    /** @param  list<int>  $times */
+    private static function schedule_at($order_id, array $times)
+    {
+        try {
+            if (function_exists('as_schedule_single_action')) {
+                $args = ['order_id' => $order_id];
+                as_unschedule_all_actions(self::CHECK_HOOK, $args, self::CHECK_GROUP);
+                foreach (array_unique($times) as $time) {
+                    as_schedule_single_action($time, self::CHECK_HOOK, $args, self::CHECK_GROUP);
+                }
+
+                return;
             }
 
-            return;
-        }
-
-        wp_clear_scheduled_hook(self::CHECK_HOOK, [$order_id]);
-        foreach (array_unique($times) as $time) {
-            wp_schedule_single_event($time, self::CHECK_HOOK, [$order_id]);
+            wp_clear_scheduled_hook(self::CHECK_HOOK, [$order_id]);
+            foreach (array_unique($times) as $time) {
+                wp_schedule_single_event($time, self::CHECK_HOOK, [$order_id]);
+            }
+        } catch (Throwable $e) {
+            // Action Scheduler throws when it cannot save one.
+            Orboni_EDD_Log::error(sprintf('Order %d: its checks could not be scheduled: %s', $order_id, $e->getMessage()));
         }
     }
 
-    /** A scheduled read-back. */
+    /** Another read-back soon, after one that could not be done; further apart the longer ago the page ended. */
+    private static function check_again($order_id)
+    {
+        $past = time() - (int) edd_get_order_meta($order_id, self::META_EXPIRES, true);
+        if ($past >= self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
+            return;
+        }
+
+        $at = time() + (int) max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $past / 4);
+        try {
+            if (function_exists('as_schedule_single_action')) {
+                $args = ['order_id' => $order_id];
+                // Not as_next_scheduled_action(): it answers for the check that is running now.
+                $sooner = as_get_scheduled_actions([
+                    'hook' => self::CHECK_HOOK, 'args' => $args, 'group' => self::CHECK_GROUP, 'status' => ActionScheduler_Store::STATUS_PENDING,
+                    'date' => $at, 'date_compare' => '<=', 'per_page' => 1,
+                ], 'ids');
+                if (! $sooner) {
+                    as_schedule_single_action($at, self::CHECK_HOOK, $args, self::CHECK_GROUP);
+                }
+
+                return;
+            }
+
+            $next = wp_next_scheduled(self::CHECK_HOOK, [$order_id]);
+            if ($next === false || $next > $at) {
+                wp_schedule_single_event($at, self::CHECK_HOOK, [$order_id]);
+            }
+        } catch (Throwable $e) {
+            Orboni_EDD_Log::error(sprintf('Order %d: another check could not be scheduled: %s', $order_id, $e->getMessage()));
+        }
+    }
+
+    /** A scheduled read-back: the order's pages, the oldest first. */
     public static function check($order_id)
     {
-        $order = edd_get_order((int) $order_id);
-        $secret = Orboni_EDD_Gateway::secret_key();
-        if (! $order || $secret === '' || $order->gateway !== Orboni_EDD_Gateway::ID || Orboni_EDD_Gateway::is_paid_status($order->status)) {
+        if (Orboni_EDD_Gateway::secret_key() === '') {
             return;
         }
 
-        $id = (string) edd_get_order_meta($order->id, Orboni_EDD_Gateway::META_SESSION, true);
+        foreach (array_slice(self::sessions((int) $order_id), -self::PAGES_READ) as $id) {
+            self::sync((int) $order_id, $id);
+        }
+    }
+
+    /** Paid or taken back, with a step Easy Digital Downloads has not done yet. */
+    public static function unfinished($order_id)
+    {
+        return in_array((string) edd_get_order_meta((int) $order_id, self::META_STEP, true), [self::PAYING, self::REVERSING], true);
+    }
+
+    /** @return array<string, string> by page */
+    private static function states($order_id)
+    {
+        $kept = edd_get_order_meta($order_id, self::META_STATE, true);
+        if (is_array($kept)) {
+            return $kept;
+        }
+        // Kept before 1.0.2: "id:status:payment_status" of the page read last.
+        $parts = explode(':', (string) $kept);
+
+        return count($parts) === 3 ? [$parts[0] => $parts[1].':'.$parts[2]] : [];
+    }
+
+    /** @param  array<string, mixed>  $session */
+    private static function state(array $session)
+    {
+        return ($session['status'] ?? '').':'.($session['payment_status'] ?? '');
+    }
+
+    /** @param  array<string, mixed>  $session */
+    private static function set_state($order_id, array $session)
+    {
+        $states = self::states($order_id);
+        $states[(string) $session['id']] = self::state($session);
+        edd_update_order_meta($order_id, self::META_STATE, $states);
+    }
+
+    /** Whether money arrived, or is on its way, on another of the order's pages. */
+    private static function elsewhere($order_id, $id)
+    {
+        foreach (self::states($order_id) as $page => $state) {
+            if ($page !== $id && self::has_money(['payment_status' => explode(':', $state)[1] ?? ''])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** The order's first transaction, as the database has it, or an empty string. @throws RuntimeException when it could not be read */
+    private static function transaction($order_id)
+    {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- read back past Easy Digital Downloads' cache.
+        $found = $wpdb->get_var($wpdb->prepare("SELECT transaction_id FROM {$wpdb->edd_order_transactions} WHERE object_type = 'order' AND object_id = %d ORDER BY date_created, id LIMIT 1", $order_id));
+        if ((string) $wpdb->last_error !== '') {
+            throw new RuntimeException('The order\'s transaction could not be read.');
+        }
+
+        return (string) $found;
+    }
+
+    /** @return array<int, string> the order's items' statuses, as the database has them @throws RuntimeException when they could not be read */
+    private static function items($order_id)
+    {
+        global $wpdb;
+
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- read back past Easy Digital Downloads' cache.
+        $rows = $wpdb->get_results($wpdb->prepare("SELECT id, status FROM {$wpdb->edd_order_items} WHERE order_id = %d", $order_id));
+        if ((string) $wpdb->last_error !== '') {
+            throw new RuntimeException('The order\'s items could not be read.');
+        }
+
+        return array_map('strval', wp_list_pluck((array) $rows, 'status', 'id'));
+    }
+
+    /** The session that paid the order, or an empty string. */
+    private static function paid_by($order_id)
+    {
+        $id = (string) edd_get_order_meta($order_id, self::META_PAID_BY, true);
         if ($id === '') {
-            return;
+            // Before 1.0.2.
+            $transaction = self::transaction($order_id);
+            $id = in_array($transaction, self::sessions($order_id), true) ? $transaction : '';
         }
 
-        $session = (new Orboni_EDD_Api($secret))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_EDD_Log::error(sprintf('Order %d: scheduled check could not read session %s: %s', $order->id, $id, $session->get_error_message()));
+        return $id;
+    }
 
-            return;
+    /** @throws RuntimeException when it was not saved */
+    private static function keep($order_id, $key, $value)
+    {
+        edd_update_order_meta($order_id, $key, $value);
+        wp_cache_delete($order_id, 'edd_order_meta');
+        if ((string) edd_get_order_meta($order_id, $key, true) !== $value) {
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- only written to the log.
+            throw new RuntimeException('The order\'s '.$key.' was not saved.');
         }
-
-        self::apply_locked($order->id, $session);
     }
 
     /**
      * @param  Order  $order
      * @param  array<string, mixed>  $session  Orboni's checkout session object
      * @param  string  $event  the webhook's type, when a webhook brought it
+     *
+     * @throws RuntimeException when Easy Digital Downloads did not do a step
      */
     private static function apply($order, array $session, $event = '')
     {
         $order_id = (int) $order->id;
         $id = (string) ($session['id'] ?? '');
-        if ($id === '' || ! self::belongs($order, $session)) {
+        if (! self::belongs($order_id, $session)) {
             Orboni_EDD_Log::error(sprintf('Order %d: session %s is not this order\'s; left alone.', $order_id, $id));
 
             return;
         }
 
-        $status = (string) ($session['status'] ?? '');
-        $payment = (string) ($session['payment_status'] ?? '');
-        $state = $id.':'.$status.':'.$payment;
-        $paid_here = $status === 'complete' && $payment === 'paid';
+        $paid_by = self::paid_by($order_id);
+        if ($paid_by !== '') {
+            self::follow($order, $paid_by, $session, $event);
+
+            return;
+        }
+
+        $state = self::state($session);
+        if ((self::states($order_id)[$id] ?? '') === $state) {
+            return;
+        }
 
         if (Orboni_EDD_Gateway::is_paid_status($order->status)) {
-            self::after_paid($order, $session, $event, $paid_here, $state);
+            if ($state === 'complete:paid') {
+                if ($order->status === 'complete' && $order->gateway === Orboni_EDD_Gateway::ID && self::transaction($order_id) === '') {
+                    // No gateway paid it: an admin completed it by hand, as one does who has seen this money.
+                    edd_insert_payment_note($order_id, __('This order was completed by hand before its Orboni payment was recorded here. Check whether the buyer also paid for it another way before sending anything back.', 'orboni-for-easy-digital-downloads'));
+                    self::pay($order_id, $session);
 
-            return;
+                    return;
+                }
+                self::paid_twice($order_id, $session);
+            }
+        } elseif ($state === 'complete:paid') {
+            if (! self::complete($order, $session)) {
+                return;
+            }
+        } else {
+            self::unpaid($order, $session);
         }
 
-        if ((string) edd_get_order_meta($order_id, self::META_STATE, true) === $state) {
-            return;
-        }
-        edd_update_order_meta($order_id, self::META_STATE, $state);
+        self::set_state($order_id, $session);
+    }
 
-        if ($paid_here) {
-            self::complete($order, $session);
+    /**
+     * A session that has not paid its order.
+     *
+     * @param  Order  $order
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when Easy Digital Downloads did not change the order
+     */
+    private static function unpaid($order, array $session)
+    {
+        $order_id = (int) $order->id;
+        $id = (string) $session['id'];
+        $status = (string) ($session['status'] ?? '');
 
-            return;
-        }
-
-        switch ($payment) {
+        switch ((string) ($session['payment_status'] ?? '')) {
             case 'processing':
                 self::move($order, 'processing', __('A payment is on the chain and waiting for confirmations. The order will be completed by itself once it is final.', 'orboni-for-easy-digital-downloads'));
 
@@ -227,41 +538,56 @@ class Orboni_EDD_Order_Sync
                 ));
 
                 return;
+
+            case 'unpaid':
+                break;
+
+            default:
+                return;
         }
 
-        if ($status === 'expired' && $payment === 'unpaid') {
-            // A newer session (the buyer came back and pressed Purchase again) still counts.
-            if ((string) edd_get_order_meta($order_id, Orboni_EDD_Gateway::META_SESSION, true) === $id && $order->status === 'pending') {
-                self::move($order, 'abandoned', __('The Orboni payment page expired with nothing paid.', 'orboni-for-easy-digital-downloads'));
-            }
+        if (self::elsewhere($order_id, $id)) {
+            return;
+        }
+
+        $gone = $order->status === 'processing' && (explode(':', self::states($order_id)[$id] ?? '')[1] ?? '') === 'processing';
+        // A newer session (the buyer came back and pressed Purchase again) still counts, and so does another gateway.
+        $waits = (string) edd_get_order_meta($order_id, Orboni_EDD_Gateway::META_SESSION, true) === $id
+            && $order->gateway === Orboni_EDD_Gateway::ID;
+        if ($status === 'expired' && $waits && ($order->status === 'pending' || $gone)) {
+            self::move($order, 'abandoned', __('The Orboni payment page expired with nothing paid.', 'orboni-for-easy-digital-downloads'));
+        } elseif ($gone) {
+            self::move($order, 'pending', __('The payment that was on its way is no longer on the chain: nothing is paid yet.', 'orboni-for-easy-digital-downloads'));
         }
     }
 
     /**
      * This order's session: made for it by this store. The webhook checks
      * the same before reading anything back, and a session read back is
-     * checked again here.
+     * checked again here. The order's gateway is not: a buyer who went back
+     * and chose another may still pay this page.
      *
-     * @param  Order  $order
      * @param  array<string, mixed>  $session
      */
-    public static function belongs($order, array $session)
+    private static function belongs($order_id, array $session)
     {
-        $id = (string) ($session['id'] ?? '');
-        $known = edd_get_order_meta($order->id, Orboni_EDD_Gateway::META_SESSIONS, true);
-
-        return $order->gateway === Orboni_EDD_Gateway::ID
-            && is_array($known) && in_array($id, $known, true)
-            && (string) ($session['client_reference_id'] ?? '') === (string) $order->id
+        return in_array((string) ($session['id'] ?? ''), self::sessions($order_id), true)
+            && (string) ($session['client_reference_id'] ?? '') === (string) $order_id
             && (string) (((array) ($session['metadata'] ?? []))['edd_site'] ?? '') === Orboni_EDD_Gateway::site_key();
     }
 
     /**
+     * Paid in full.
+     *
      * @param  Order  $order
      * @param  array<string, mixed>  $session
+     * @return bool false when the state is kept already
+     *
+     * @throws RuntimeException when Easy Digital Downloads did not do a step
      */
     private static function complete($order, array $session)
     {
+        $order_id = (int) $order->id;
         $asked = (int) ($session['amount_total'] ?? 0);
         $asked_in = strtoupper((string) ($session['currency'] ?? ''));
         $currency = strtoupper((string) $order->currency);
@@ -276,69 +602,357 @@ class Orboni_EDD_Order_Sync
                 Orboni_EDD_Gateway::format_minor($due, $currency)
             ));
 
-            return;
+            return true;
         }
 
-        edd_insert_payment_note($order->id, self::paid_note($session));
-        edd_set_payment_transaction_id($order->id, (string) $session['id']);
-        edd_update_order_status($order->id, 'complete');
-        Orboni_EDD_Log::info(sprintf('Order %d: paid by session %s.', $order->id, $session['id']));
+        self::pay($order_id, $session);
+
+        return false;
     }
 
     /**
-     * @param  Order  $order
      * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when Easy Digital Downloads did not do a step
      */
-    private static function after_paid($order, array $session, $event, $paid_here, $state)
+    private static function pay($order_id, array $session)
+    {
+        self::keep($order_id, self::META_STEP, self::PAYING);
+        self::keep($order_id, self::META_PAID_BY, (string) $session['id']);
+        edd_insert_payment_note($order_id, self::paid_note($session));
+        self::grant($order_id, $session);
+    }
+
+    /** Whether the session is the order's transaction, as Easy Digital Downloads keeps it, past its filter. */
+    private static function recorded($order_id, $id)
+    {
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Easy Digital Downloads' own filter.
+        return self::transaction($order_id) === (string) apply_filters('edd_set_payment_transaction_id', $id, $order_id);
+    }
+
+    /**
+     * What is left of a paid order, each read back: its transaction, its
+     * status (on which Easy Digital Downloads runs its purchase actions),
+     * its items (which unlock the files) and those actions, whichever of
+     * them were not done. Actions that began are not run again, since what
+     * they had done would be done twice: when another plugin stops them,
+     * the receipt, which comes after them, is sent and a note tells the
+     * store.
+     *
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when one of them is still not done
+     */
+    private static function grant($order_id, array $session)
     {
         $id = (string) $session['id'];
-        $paid_by = (string) $order->get_transaction_id();
+        $order = self::fresh($order_id);
+        if ($order && ! self::recorded($order_id, $id)) {
+            if ($order->gateway !== Orboni_EDD_Gateway::ID) {
+                // The buyer chose another after this page was opened, then paid here.
+                edd_update_order($order_id, ['gateway' => Orboni_EDD_Gateway::ID]);
+            }
+            edd_set_payment_transaction_id($order_id, $id);
+            if (! self::recorded($order_id, $id)) {
+                throw new RuntimeException('Easy Digital Downloads did not save the order\'s transaction.');
+            }
+        }
 
-        if ($paid_by === $id) {
-            if ($event === self::REVERSED && ! $paid_here && $order->status === 'complete') {
-                // Recorded, so the session paid in full again completes the order again.
-                edd_update_order_meta($order->id, self::META_STATE, $state);
-                self::move($order, 'on_hold', sprintf(
-                    /* translators: %s: the amount still counted as received, with its currency */
-                    __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. Access is paused until the Orboni dashboard shows it paid again.', 'orboni-for-easy-digital-downloads'),
-                    self::money($session, 'amount_received')
-                ));
-                Orboni_EDD_Log::error(sprintf('Order %d: payment reversed on session %s.', $order->id, $id));
-            } elseif ($event === self::EXTRA) {
-                edd_insert_payment_note($order->id, sprintf(
-                    /* translators: %s: the amount received in all, with its currency */
-                    __('More money arrived after this order was paid: %s received in all. Orboni does not complete an order twice; send the difference back from your wallet if the buyer asks.', 'orboni-for-easy-digital-downloads'),
-                    self::money($session, 'amount_received')
-                ));
+        self::through_actions($order_id, static function () use ($order_id) {
+            self::set_status($order_id, 'complete');
+        });
+        $order = self::set_status($order_id, 'complete');
+        self::set_items($order_id, 'complete', static function ($status) {
+            return ! in_array($status, ['complete', 'refunded', 'partially_refunded'], true);
+        });
+
+        if ($order->type === 'sale') {
+            // It did not get to its purchase actions.
+            if (empty($order->date_completed) && self::actions($order_id) === '') {
+                self::through_actions($order_id, static function () use ($order_id) {
+                    edd_complete_purchase($order_id, 'complete', 'pending');
+                });
+                $order = self::fresh($order_id);
+            }
+            // Nor to the date it saves between them, which stops it running them again.
+            if ($order && empty($order->date_completed) && self::actions($order_id) !== '') {
+                $date = EDD()->utils->date()->format('mysql');
+                edd_update_order($order_id, ['date_completed' => $date, 'date_refundable' => edd_get_refund_date($date) ?: '']);
+                $order = self::fresh($order_id);
+            }
+            if (! $order || empty($order->date_completed)) {
+                throw new RuntimeException('Easy Digital Downloads did not finish the purchase.');
+            }
+        }
+        if (self::actions($order_id) === self::BEGUN) {
+            self::after_stopped_actions($order);
+        }
+
+        self::settle($order_id, self::PAID, $session);
+        Orboni_EDD_Log::info(sprintf('Order %d: paid by session %s.', $order_id, $id));
+    }
+
+    /** Easy Digital Downloads' purchase actions: an empty string, BEGUN or DONE. */
+    private static function actions($order_id)
+    {
+        return (string) edd_get_order_meta($order_id, self::META_ACTIONS, true);
+    }
+
+    /**
+     * A step that may run the purchase actions, where another plugin may
+     * fail. Once they have begun, that is logged and what is left is done
+     * here and now: Easy Digital Downloads' delayed actions are due in half
+     * a minute, and send no receipt without the step after the failure.
+     *
+     * @throws Throwable what stopped it before they began
+     */
+    private static function through_actions($order_id, callable $step)
+    {
+        try {
+            $step();
+        } catch (Throwable $e) {
+            wp_cache_delete($order_id, 'edd_order_meta');
+            if (self::actions($order_id) !== self::BEGUN) {
+                throw $e;
+            }
+            Orboni_EDD_Log::error(sprintf('Order %d: another plugin stopped its purchase actions: %s', $order_id, $e->getMessage()));
+        }
+    }
+
+    /**
+     * Easy Digital Downloads' own last steps of a purchase, after its
+     * actions stopped before their end: the receipt, unless the store has
+     * switched it off by unhooking it, and what is left for later. Once.
+     *
+     * @param  Order  $order
+     *
+     * @throws RuntimeException when that was not saved
+     */
+    private static function after_stopped_actions($order)
+    {
+        $order_id = (int) $order->id;
+        self::keep($order_id, self::META_ACTIONS, self::DONE);
+        edd_insert_payment_note($order_id, __('Another plugin, or the server, stopped this purchase before all its actions had run. They are not run again, so that nothing is done twice: check that the buyer has the receipt, and what your other plugins add to a purchase, such as a licence key.', 'orboni-for-easy-digital-downloads'));
+        Orboni_EDD_Log::error(sprintf('Order %d: its purchase actions stopped before their end.', $order_id));
+
+        if (has_action('edd_complete_purchase', 'edd_trigger_purchase_receipt') !== false) {
+            edd_trigger_purchase_receipt($order_id, edd_get_payment($order_id), edd_get_customer($order->customer_id));
+        }
+        // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Easy Digital Downloads' own: the receipt and what else it leaves for later, once.
+        do_action('edd_after_payment_scheduled_actions', $order_id, false);
+    }
+
+    /**
+     * What is left of taking a paid order back, each read back: On Hold, and
+     * its items, whose files Easy Digital Downloads gives by their own
+     * status.
+     *
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when one of them is still not done
+     */
+    private static function take_back($order_id, array $session)
+    {
+        self::set_status($order_id, 'on_hold');
+        self::set_items($order_id, 'on_hold', static function ($status) {
+            return in_array($status, edd_get_deliverable_order_item_statuses(), true);
+        });
+
+        self::settle($order_id, self::REVERSED_STEP, $session);
+    }
+
+    /** @return Order with that status in the database @throws RuntimeException when it has another */
+    private static function set_status($order_id, $status)
+    {
+        $order = self::fresh($order_id);
+        if ($order && $order->status !== $status) {
+            edd_update_order_status($order_id, $status);
+            $order = self::fresh($order_id);
+        }
+        if (! $order || $order->status !== $status) {
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- only written to the log.
+            throw new RuntimeException('Easy Digital Downloads did not change the order to '.$status.'.');
+        }
+
+        return $order;
+    }
+
+    /**
+     * The order's items Easy Digital Downloads did not change with it.
+     *
+     * @param  callable(string): bool  $left  whether an item of that status is one
+     *
+     * @throws RuntimeException when one is still left
+     */
+    private static function set_items($order_id, $status, callable $left)
+    {
+        foreach (array_filter(self::items($order_id), $left) as $item_id => $was) {
+            edd_update_order_item($item_id, ['status' => $status]);
+        }
+        if (array_filter(self::items($order_id), $left) !== []) {
+            // phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- only written to the log.
+            throw new RuntimeException('Easy Digital Downloads did not change the order\'s items to '.$status.'.');
+        }
+    }
+
+    /**
+     * Paid, or taken back, all of it: read again for two days.
+     *
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when the step was not saved
+     */
+    private static function settle($order_id, $step, array $session)
+    {
+        self::keep($order_id, self::META_STEP, $step);
+        self::set_state($order_id, $session);
+        self::schedule_at($order_id, array_map(static function ($minutes) {
+            return time() + $minutes * MINUTE_IN_SECONDS;
+        }, self::CHECK_AFTER_PAID));
+    }
+
+    /**
+     * How far the order's payment got. One paid before 1.0.2 has no step:
+     * what it shows tells, and an empty string is an order its admins moved.
+     *
+     * @param  Order  $order
+     */
+    private static function step($order, $paid_by)
+    {
+        $step = (string) edd_get_order_meta($order->id, self::META_STEP, true);
+        if ($step !== '') {
+            return $step;
+        }
+        if (Orboni_EDD_Gateway::is_paid_status($order->status)) {
+            return self::PAID;
+        }
+        if ((self::states((int) $order->id)[$paid_by] ?? '') === 'complete:paid') {
+            return empty($order->date_completed) ? self::PAYING : '';
+        }
+
+        return $order->status === 'on_hold' ? self::REVERSED_STEP : '';
+    }
+
+    /**
+     * An order one of its sessions paid: the rest of a step that failed, its
+     * money gone or back, and money on another page.
+     *
+     * @param  Order  $order
+     * @param  string  $paid_by  the session that paid it
+     * @param  array<string, mixed>  $session
+     *
+     * @throws RuntimeException when Easy Digital Downloads did not do a step
+     */
+    private static function follow($order, $paid_by, array $session, $event)
+    {
+        $order_id = (int) $order->id;
+        $id = (string) $session['id'];
+        $state = self::state($session);
+        $paid_here = $state === 'complete:paid';
+        $new = (self::states($order_id)[$id] ?? '') !== $state;
+
+        $status = (string) $order->status;
+        $step = self::step($order, $paid_by);
+
+        // Paid by another page or, while this payment could not be recorded, through another gateway.
+        if ($id !== $paid_by
+            || ($step === self::PAYING && Orboni_EDD_Gateway::is_paid_status($status) && ! self::recorded($order_id, $id)
+                && ($order->gateway !== Orboni_EDD_Gateway::ID || self::transaction($order_id) !== ''))) {
+            if ($paid_here && $new) {
+                self::paid_twice($order_id, $session);
+                self::set_state($order_id, $session);
             }
 
             return;
         }
 
-        // Another of the order's sessions paid too: the buyer paid twice.
-        if ($paid_here && (string) edd_get_order_meta($order->id, self::META_STATE, true) !== $state) {
-            edd_update_order_meta($order->id, self::META_STATE, $state);
-            edd_insert_payment_note($order->id, sprintf(
-                /* translators: 1: Orboni session id, 2: the amount received, with its currency */
-                __('This order was already paid, and a second payment page (%1$s) was paid as well: %2$s. Send it back to the buyer from your wallet.', 'orboni-for-easy-digital-downloads'),
-                $id,
+        $left = ! $paid_here && ($event === self::REVERSED || ($session['review_reason'] ?? '') === 'reversed');
+        $grant = $paid_here && in_array($step, [self::PAYING, self::REVERSING, self::REVERSED_STEP], true);
+        $take_back = ! $paid_here && ($step === self::REVERSING || ($left && in_array($step, [self::PAYING, self::PAID], true)));
+        // Refunded, revoked or moved elsewhere by an admin meanwhile: theirs.
+        $ours = $step !== '' && ($status === 'complete'
+            || ($step === self::PAYING && ! Orboni_EDD_Gateway::is_paid_status($status))
+            || (in_array($step, [self::REVERSING, self::REVERSED_STEP], true) && $status === 'on_hold'));
+
+        if (! $ours) {
+            // Money that came back, or left, is said, before anyone sends back what never came.
+            if ($grant && $new) {
+                edd_insert_payment_note($order_id, sprintf(
+                    /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the order's status, e.g. "Refunded" */
+                    __('Orboni shows session %1$s paid in full (%2$s received), but this order is %3$s. It was left as it is.', 'orboni-for-easy-digital-downloads'),
+                    $id,
+                    self::money($session, 'amount_received'),
+                    edd_get_payment_status_label($status)
+                ));
+                self::set_state($order_id, $session);
+            } elseif ($left && $new) {
+                edd_insert_payment_note($order_id, sprintf(
+                    /* translators: %s: the amount still counted as received, with its currency */
+                    __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. The order was left as it is.', 'orboni-for-easy-digital-downloads'),
+                    self::money($session, 'amount_received')
+                ));
+                self::set_state($order_id, $session);
+                Orboni_EDD_Log::error(sprintf('Order %d: payment reversed on session %s, the order left as it is.', $order_id, $id));
+            }
+        } elseif ($grant) {
+            if ($step !== self::PAYING) {
+                edd_insert_payment_note($order_id, sprintf(
+                    /* translators: %s: Orboni session id */
+                    __('Orboni shows session %s paid in full again: the order is completed again.', 'orboni-for-easy-digital-downloads'),
+                    $id
+                ));
+            }
+            self::keep($order_id, self::META_STEP, self::PAYING);
+            self::grant($order_id, $session);
+        } elseif ($take_back) {
+            if ($step !== self::REVERSING) {
+                edd_insert_payment_note($order_id, sprintf(
+                    /* translators: %s: the amount still counted as received, with its currency */
+                    __('Orboni reports that money which paid this order left the chain (a reorganisation or a double spend); %s still counts as received. Access is paused until the Orboni dashboard shows it paid again.', 'orboni-for-easy-digital-downloads'),
+                    self::money($session, 'amount_received')
+                ));
+                Orboni_EDD_Log::error(sprintf('Order %d: payment reversed on session %s.', $order_id, $id));
+            }
+            self::keep($order_id, self::META_STEP, self::REVERSING);
+            self::take_back($order_id, $session);
+        }
+
+        if ($event === self::EXTRA) {
+            edd_insert_payment_note($order_id, sprintf(
+                /* translators: %s: the amount received in all, with its currency */
+                __('More money arrived after this order was paid: %s received in all. Orboni does not complete an order twice; send the difference back from your wallet if the buyer asks.', 'orboni-for-easy-digital-downloads'),
                 self::money($session, 'amount_received')
             ));
-            Orboni_EDD_Log::error(sprintf('Order %d: paid twice, again by session %s.', $order->id, $id));
         }
     }
 
     /**
-     * A note, and the order's status if it changes.
+     * The order was paid, and this page as well: the buyer paid twice.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function paid_twice($order_id, array $session)
+    {
+        edd_insert_payment_note($order_id, sprintf(
+            /* translators: 1: Orboni session id, 2: the amount received, with its currency */
+            __('This order was already paid, and a second payment page (%1$s) was paid as well: %2$s. Send it back to the buyer from your wallet.', 'orboni-for-easy-digital-downloads'),
+            (string) $session['id'],
+            self::money($session, 'amount_received')
+        ));
+        Orboni_EDD_Log::error(sprintf('Order %d: paid twice, again by session %s.', $order_id, $session['id']));
+    }
+
+    /**
+     * The order's status, if it changes, then a note.
      *
      * @param  Order  $order
+     *
+     * @throws RuntimeException when Easy Digital Downloads did not change it
      */
     private static function move($order, $status, $note)
     {
+        self::set_status((int) $order->id, $status);
         edd_insert_payment_note($order->id, $note);
-        if ($order->status !== $status) {
-            edd_update_order_status($order->id, $status);
-        }
     }
 
     /** "Paid with 25.00 USDT on TRON (25.00 USD) through Orboni, session cs_live_…." @param  array<string, mixed>  $session */

@@ -11,8 +11,9 @@ defined('ABSPATH') || exit;
  * Answers: 200 for an event taken or one that is not this store's (Orboni
  * sends every event of a project to each of its endpoints, and a non-2xx
  * would be sent again for days); 401 for a bad signature; 400 for a body that
- * is no event; 503 while the store cannot decide yet (no signing secret
- * saved, Orboni not answering, the order busy) — Orboni retries it later.
+ * is no event; 503 while it is not all done (no signing secret saved,
+ * Orboni not answering, the order busy or not read, a step Easy Digital
+ * Downloads did not do) — Orboni sends it again later.
  */
 class Orboni_EDD_Webhook
 {
@@ -72,29 +73,27 @@ class Orboni_EDD_Webhook
             return self::answer(200, 'ignored');
         }
 
-        $order = edd_get_order((int) $reference);
-        $known = $order ? edd_get_order_meta($order->id, Orboni_EDD_Gateway::META_SESSIONS, true) : null;
-        if (! $order || $order->gateway !== Orboni_EDD_Gateway::ID || ! is_array($known) || ! in_array($id, $known, true)) {
+        $order_id = (int) $reference;
+        if (! Orboni_EDD_Order_Sync::knows($order_id, $id)) {
+            global $wpdb;
+            if ((string) $wpdb->last_error !== '') {
+                // The order could not be read, which is not the same as none.
+                return self::answer(503, 'failed');
+            }
             Orboni_EDD_Log::info(sprintf('Webhook %s for session %s: no order of this store has it.', $type, $id));
 
             return self::answer(200, 'ignored');
         }
 
-        $session = (new Orboni_EDD_Api($key))->get_session($id);
-        if (is_wp_error($session)) {
-            Orboni_EDD_Log::error(sprintf('Webhook %s, order %d: could not read session %s back: %s', $type, $order->id, $id, $session->get_error_message()));
+        [$result] = Orboni_EDD_Order_Sync::sync($order_id, $id, $type, (string) ($event['id'] ?? ''));
+        Orboni_EDD_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $order_id, $result));
 
-            return self::answer(503, 'retry_later');
+        // Not all done: Orboni sends it again.
+        if (in_array($result, ['busy', 'unavailable', 'failed'], true)) {
+            return self::answer(503, $result);
         }
 
-        $taken = Orboni_EDD_Order_Sync::apply_locked($order->id, $session, $type, (string) ($event['id'] ?? ''));
-        if ($taken === null) {
-            return self::answer(503, 'busy');
-        }
-
-        Orboni_EDD_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $order->id, $taken ? 'applied' : 'already taken'));
-
-        return self::answer(200, $taken ? 'received' : 'duplicate');
+        return self::answer(200, $result === 'applied' ? 'received' : $result);
     }
 
     private static function answer($code, $result)

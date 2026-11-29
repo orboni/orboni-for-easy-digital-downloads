@@ -54,6 +54,12 @@ class Orboni_EDD_Gateway
 
     public const WEBHOOK_SECRET = '/^whsec_[A-Za-z0-9]+$/';
 
+    /** @var array<string, array<string, mixed>|WP_Error> the sessions read in this request */
+    private static $read = [];
+
+    /** @var bool on the buyer's return: money arrived, or is on its way */
+    private static $arrived = false;
+
     public static function register()
     {
         add_filter('edd_payment_gateways', [self::class, 'add_gateway']);
@@ -61,6 +67,7 @@ class Orboni_EDD_Gateway
         add_filter('edd_is_gateway_active', [self::class, 'is_active'], 10, 2);
         add_action('edd_'.self::ID.'_cc_form', [self::class, 'checkout_note']);
         add_action('edd_gateway_'.self::ID, [self::class, 'process_purchase']);
+        add_action('edd_built_order', [self::class, 'keep_choice'], 10, 2);
 
         add_filter('edd_settings_sections_gateways', [self::class, 'add_section']);
         add_filter('edd_settings_gateways', [self::class, 'add_settings']);
@@ -190,6 +197,19 @@ class Orboni_EDD_Gateway
             return;
         }
 
+        // The order this browser made before may have money on it already: the
+        // buyer follows that payment instead of making another.
+        $paid = self::paid_meanwhile();
+        if ($paid === null) {
+            edd_set_error('orboni_unavailable', self::unavailable());
+            edd_send_back_to_checkout($back);
+
+            return;
+        }
+        if ($paid !== '') {
+            self::redirect($paid);
+        }
+
         $payment_data = [
             'price' => $purchase_data['price'],
             'user_email' => $purchase_data['user_email'],
@@ -230,6 +250,9 @@ class Orboni_EDD_Gateway
             return;
         }
 
+        // The checkout's own way back to this order, should the buyer return to the cart or try again.
+        EDD()->session->set('edd_resume_payment', $order_id);
+
         $url = self::session_url($order, $currency);
         if ($url === '') {
             edd_send_back_to_checkout($back);
@@ -237,10 +260,69 @@ class Orboni_EDD_Gateway
             return;
         }
 
-        // The checkout's own way back to this order, should the buyer return to the cart.
-        EDD()->session->set('edd_resume_payment', $order_id);
-
         self::redirect($url);
+    }
+
+    /**
+     * Easy Digital Downloads 3.1 takes a pending order up again under the
+     * gateway it had first. The one the buyer has chosen now is kept, when
+     * one of the two is Orboni: an order that waits for another gateway is
+     * not ours to abandon.
+     *
+     * @param  array<string, mixed>  $order_data
+     */
+    public static function keep_choice($order_id, $order_data)
+    {
+        $gateway = is_array($order_data) ? (string) ($order_data['gateway'] ?? '') : '';
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- read as Easy Digital Downloads reads it, after its own checks.
+        if ($gateway === '' && isset($_POST['edd-gateway']) && is_string($_POST['edd-gateway'])) {
+            $gateway = sanitize_key(wp_unslash($_POST['edd-gateway']));
+        }
+        // phpcs:enable WordPress.Security.NonceVerification.Missing
+        $order = $gateway === '' ? null : edd_get_order((int) $order_id);
+        if ($order && $order->gateway !== $gateway && in_array(self::ID, [$order->gateway, $gateway], true)) {
+            edd_update_order((int) $order_id, ['gateway' => $gateway]);
+        }
+    }
+
+    /**
+     * Where the buyer goes when the order this browser made before has money
+     * on one of its pages: that page while it asks for the rest, and
+     * otherwise the order's own page on this store. That one empties the
+     * cart, so the next purchase is a new one. An empty string when there
+     * is no such money, null when Orboni could not be asked.
+     *
+     * @return string|null
+     */
+    private static function paid_meanwhile()
+    {
+        $order = edd_get_order((int) EDD()->session->get('edd_resume_payment'));
+        if (! $order || ! in_array($order->status, array_merge(edd_recoverable_order_statuses(), ['processing', 'on_hold', 'complete']), true)) {
+            return '';
+        }
+
+        $api = new Orboni_EDD_Api(self::secret_key());
+        foreach (array_reverse(array_slice(Orboni_EDD_Order_Sync::sessions($order->id), -Orboni_EDD_Order_Sync::PAGES_READ)) as $id) {
+            $session = self::$read[$id] = $api->get_session($id);
+            if (is_wp_error($session)) {
+                // No such session, or no such key: another project's, which this one cannot read.
+                if (! in_array((int) (((array) $session->get_error_data())['status'] ?? 0), [401, 404], true)) {
+                    Orboni_EDD_Log::error(sprintf('Order %d: could not read session %s: %s', $order->id, $id, $session->get_error_message()));
+
+                    return null;
+                }
+            } elseif (($session['payment_status'] ?? '') === 'partially_paid' && self::reusable($session)) {
+                return $session['url'];
+            } elseif (Orboni_EDD_Order_Sync::has_money($session)) {
+                Orboni_EDD_Order_Sync::sync($order->id, $id);
+                // The purchase just begun has another key; the order's page asks for its own.
+                edd_set_purchase_session(['purchase_key' => $order->payment_key]);
+
+                return self::return_url($order);
+            }
+        }
+
+        return '';
     }
 
     /**
@@ -259,7 +341,7 @@ class Orboni_EDD_Gateway
         // unless it has run out or is about to (REUSE_MIN_SECONDS).
         $existing = (string) edd_get_order_meta($order_id, self::META_SESSION, true);
         if ($existing !== '' && (int) edd_get_order_meta($order_id, self::META_AMOUNT, true) === $amount) {
-            $session = $api->get_session($existing);
+            $session = self::$read[$existing] ?? $api->get_session($existing);
             if (self::reusable($session)) {
                 return $session['url'];
             }
@@ -282,10 +364,13 @@ class Orboni_EDD_Gateway
             $type = self::error_type($session);
             Orboni_EDD_Log::error(sprintf('Order %d: Orboni refused a session (%s): %s', $order_id, $type, $session->get_error_message()));
 
-            // Below the least Orboni takes: under a network's minimum, or worth under $1 in another currency.
             $param = is_array($session->get_error_data()) ? (string) (($session->get_error_data())['param'] ?? '') : '';
-            if ($type === 'amount_too_small' || ($type === 'invalid_request_error' && $param === 'amount')) {
+            if ($type === 'amount_too_small') {
+                // Under the minimum of every network it could be paid on.
                 edd_set_error('orboni_minimum', __('This order is below the minimum amount for a crypto payment.', 'orboni-for-easy-digital-downloads'));
+            } elseif ($type === 'invalid_request_error' && $param === 'amount') {
+                // Outside Orboni's own limits, at either end.
+                edd_set_error('orboni_amount', __('This amount is too small or too large for a crypto payment.', 'orboni-for-easy-digital-downloads'));
             } else {
                 edd_set_error('orboni_unavailable', self::unavailable());
             }
@@ -300,13 +385,20 @@ class Orboni_EDD_Gateway
             return '';
         }
 
-        $known = edd_get_order_meta($order_id, self::META_SESSIONS, true);
-        $known = is_array($known) ? $known : [];
+        $known = Orboni_EDD_Order_Sync::sessions($order_id);
         $known[] = $session['id'];
         $expires = (int) ($session['expires_at'] ?? 0) ?: time() + HOUR_IN_SECONDS;
 
-        edd_update_order_meta($order_id, self::META_SESSION, $session['id']);
+        // Saved before the buyer sees the page: a payment on a page the order
+        // does not know would be nobody's. The same page comes back on the next try.
         edd_update_order_meta($order_id, self::META_SESSIONS, array_values(array_unique($known)));
+        if (! Orboni_EDD_Order_Sync::knows($order_id, $session['id'])) {
+            Orboni_EDD_Log::error(sprintf('Order %d: session %s was not saved with the order.', $order_id, $session['id']));
+            edd_set_error('orboni_unavailable', self::unavailable());
+
+            return '';
+        }
+        edd_update_order_meta($order_id, self::META_SESSION, $session['id']);
         edd_update_order_meta($order_id, self::META_AMOUNT, $amount);
         edd_update_order_meta($order_id, self::META_ATTEMPT, $attempt);
         edd_update_order_meta($order_id, Orboni_EDD_Order_Sync::META_EXPIRES, $expires);
@@ -351,9 +443,9 @@ class Orboni_EDD_Gateway
 
     /**
      * The buyer is back from the payment page (`?payment-confirmation=orboni`):
-     * before the page is drawn, the session is read once, so the order is
-     * right even before the webhook comes, or without one. A completed order
-     * goes on to the receipt.
+     * before the page is drawn, its session is read (the older ones too,
+     * while none has money on it), so the order is right even before the
+     * webhook comes, or without one. A completed order goes on to the receipt.
      */
     public static function on_return()
     {
@@ -365,22 +457,14 @@ class Orboni_EDD_Gateway
         $hash = isset($_GET['order']) ? sanitize_text_field(wp_unslash($_GET['order'])) : '';
         // phpcs:enable WordPress.Security.NonceVerification.Recommended
 
-        if (! $order || $order->gateway !== self::ID || ! self::is_buyer($order, $hash)) {
+        if (! $order || ! Orboni_EDD_Order_Sync::sessions($order->id) || ! self::is_buyer($order, $hash)) {
             return;
         }
 
         edd_empty_cart();
 
-        if (! self::is_paid_status($order->status)) {
-            $id = (string) edd_get_order_meta($order->id, self::META_SESSION, true);
-            if ($id !== '' && self::secret_key() !== '') {
-                $session = (new Orboni_EDD_Api(self::secret_key()))->get_session($id);
-                if (is_wp_error($session)) {
-                    Orboni_EDD_Log::error(sprintf('Order %d: could not read session %s: %s', $order->id, $id, $session->get_error_message()));
-                } else {
-                    Orboni_EDD_Order_Sync::apply_locked($order->id, $session);
-                }
-            }
+        if (self::secret_key() !== '' && (! self::is_paid_status($order->status) || Orboni_EDD_Order_Sync::unfinished($order->id))) {
+            self::$arrived = Orboni_EDD_Order_Sync::returned($order->id);
             $order = edd_get_order($order->id);
         }
 
@@ -408,11 +492,17 @@ class Orboni_EDD_Gateway
         $order = edd_get_order(absint(wp_unslash($_GET['payment-id'])));
         $hash = isset($_GET['order']) ? sanitize_text_field(wp_unslash($_GET['order'])) : '';
         // phpcs:enable WordPress.Security.NonceVerification.Recommended
-        if (! $order || $order->gateway !== self::ID || ! self::is_buyer($order, $hash)) {
+        if (! $order || ! Orboni_EDD_Order_Sync::sessions($order->id) || ! self::is_buyer($order, $hash)) {
             return $content;
         }
 
-        switch ($order->status) {
+        $status = $order->status;
+        if (self::$arrived && in_array($status, edd_recoverable_order_statuses(), true)) {
+            // The order could not follow it yet; a later check does.
+            $status = 'processing';
+        }
+
+        switch ($status) {
             case 'processing':
                 $message = __('Your payment is on its way. The order will be confirmed as soon as the network confirms the transfer, and your receipt will be emailed to you — you can close this page.', 'orboni-for-easy-digital-downloads');
                 break;
