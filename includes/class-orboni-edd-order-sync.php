@@ -17,7 +17,13 @@ defined('ABSPATH') || exit;
  * - short of the amount (partially_paid) or held for the merchant's review
  *   (held) → On Hold, with what happened;
  * - expired with nothing paid → Abandoned, if it is still the order's own
- *   session and the order still waits for it; the buyer can take it up again;
+ *   session, it ran out by itself (not closed by its back link) and the order
+ *   still waits for it; the buyer can take it up again, and a payment that
+ *   arrives late still completes it;
+ * - Failed, Abandoned, trashed or deleted for good otherwise (an admin, Easy
+ *   Digital Downloads' own clean-up, another plugin) → its pages that can
+ *   still be paid, with no money on its way, are closed at Orboni ({@see
+ *   close_pages()});
  * - a completed order is taken back to On Hold only when Orboni says money
  *   that paid it left the chain: the webhook says it (`payment_reversed`),
  *   and so does the session (`review_reason`), in case that was lost. Paid
@@ -71,10 +77,17 @@ class Orboni_EDD_Order_Sync
 
     private const CHECK_GROUP = 'orboni';
 
-    /** Minutes after the session is made, then after it expires, that it is read back. */
+    /**
+     * Minutes after the session is made, then after it expires, that it is
+     * read back. Orboni completes a payment that arrives up to a day after
+     * its page expired (`late_watch_hours`, 24).
+     */
     private const CHECK_AFTER_CREATED = [10];
 
-    private const CHECK_AFTER_EXPIRY = [2, 30, 65];
+    private const CHECK_AFTER_EXPIRY = [2, 30, 65, 180, 480, 1440, 1500];
+
+    /** Hours after a page expired that Orboni may still complete a payment on it. */
+    public const LATE_HOURS = 25;
 
     /** Minutes after it is paid or taken back: its money may leave the chain, or come back. */
     private const CHECK_AFTER_PAID = [60, 360, 720, 1440, 2160, 2880];
@@ -83,6 +96,18 @@ class Orboni_EDD_Order_Sync
     private const CHECK_AGAIN = 15;
 
     private const CHECK_AGAIN_DAYS = 3;
+
+    /**
+     * A payment on its way or held for review is read back, further apart
+     * the longer ago its page ended (at most this many minutes), for as long
+     * as Orboni watches a transfer on its way (`pending_watch_days`).
+     */
+    private const WATCH_LONGEST = 720;
+
+    private const WATCH_DAYS = 14;
+
+    /** The order statuses that end it unpaid: its pages are closed then. */
+    private const GIVEN_UP = ['failed', 'abandoned', 'trash'];
 
     /** The order's newest pages that are read: a buyer may have paid an older one. */
     public const PAGES_READ = 10;
@@ -95,9 +120,19 @@ class Orboni_EDD_Order_Sync
         'bitcoincash' => 'Bitcoin Cash', 'xrp' => 'XRP Ledger', 'stellar' => 'Stellar',
     ];
 
+    /** @var int the order this plugin is abandoning because its page ran out with nothing paid */
+    private static $running_out = 0;
+
+    /** @var array<int, true> the orders whose pages this request has closed already */
+    private static $closing = [];
+
     public static function register()
     {
         add_action(self::CHECK_HOOK, [self::class, 'check']);
+        // However it got there: an admin, Easy Digital Downloads' weekly clean-up, the trash, another plugin.
+        add_action('edd_transition_order_status', [self::class, 'given_up'], 10, 3);
+        // Deleted for good (from the trash, or with its customer), while its meta is still there.
+        add_action('edd_pre_destroy_order', [self::class, 'destroying']);
         add_action('edd_complete_download_purchase', [self::class, 'item_begins'], PHP_INT_MIN, 2);
         add_action('edd_complete_purchase', [self::class, 'actions_begin'], PHP_INT_MIN);
         add_action('edd_complete_purchase', [self::class, 'actions_end'], PHP_INT_MAX);
@@ -175,9 +210,10 @@ class Orboni_EDD_Order_Sync
      * after them all.
      *
      * @return array{0: string, 1: array<string, mixed>|null} `applied`,
-     *                                                        `duplicate` (an event already taken) or `none` (no such order); or, to
-     *                                                        be tried again, `busy`, `unavailable` (Orboni did not answer) or
-     *                                                        `failed`. Then the session, when it was read.
+     *                                                        `duplicate` (an event already taken), `none` (no such order) or `gone`
+     *                                                        (Orboni has no such session for this key); or, to be tried again,
+     *                                                        `busy`, `unavailable` (Orboni did not answer) or `failed`. Then the
+     *                                                        session, when it was read.
      */
     public static function sync($order_id, $session_id, $event = '', $event_id = '')
     {
@@ -203,6 +239,12 @@ class Orboni_EDD_Order_Sync
             }
 
             $read = (new Orboni_EDD_Api(Orboni_EDD_Gateway::secret_key()))->get_session($session_id);
+            if (is_wp_error($read) && Orboni_EDD_Api::not_found($read)) {
+                // Not this key's (test and live switched, a site moved): asking again finds no more.
+                Orboni_EDD_Log::error(sprintf('Order %d: Orboni has no session %s for this key.', $order_id, $session_id));
+
+                return ['gone', null];
+            }
             if (is_wp_error($read)) {
                 Orboni_EDD_Log::error(sprintf('Order %d: could not read session %s: %s', $order_id, $session_id, $read->get_error_message()));
                 self::check_again($order_id);
@@ -212,6 +254,7 @@ class Orboni_EDD_Order_Sync
             $session = $read;
 
             self::apply($order, $session, $event);
+            self::keep_watching($order_id, $session);
 
             if ($event_id !== '') {
                 $taken[] = $event_id;
@@ -231,7 +274,8 @@ class Orboni_EDD_Order_Sync
 
     /**
      * The buyer is back: the order's pages, the newest first, as far as the
-     * one with money on it.
+     * one with money on it. One Orboni has not (`gone`) is passed over; one
+     * that could not be read now stops it.
      *
      * @return bool whether one has
      */
@@ -300,37 +344,311 @@ class Orboni_EDD_Order_Sync
         }
     }
 
-    /** Another read-back soon, after one that could not be done; further apart the longer ago the page ended. */
-    private static function check_again($order_id)
+    /** Seconds to the next read-back: a quarter of the time since the page ended, from CHECK_AGAIN minutes, at most `$longest`. */
+    private static function back_off($since, $longest)
     {
-        $past = time() - (int) edd_get_order_meta($order_id, self::META_EXPIRES, true);
-        if ($past >= self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
+        return (int) min(max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $since / 4), $longest);
+    }
+
+    /**
+     * A read-back at `$at`, unless one comes sooner.
+     *
+     * @throws Throwable when Action Scheduler cannot save it
+     */
+    private static function add_check($order_id, $at)
+    {
+        $at = (int) $at;
+        if (function_exists('as_schedule_single_action')) {
+            $args = ['order_id' => (int) $order_id];
+            // Not as_next_scheduled_action(): it answers for the check that is running now.
+            $sooner = as_get_scheduled_actions([
+                'hook' => self::CHECK_HOOK, 'args' => $args, 'group' => self::CHECK_GROUP, 'status' => ActionScheduler_Store::STATUS_PENDING,
+                'date' => $at, 'date_compare' => '<=', 'per_page' => 1,
+            ], 'ids');
+            if (! $sooner) {
+                as_schedule_single_action($at, self::CHECK_HOOK, $args, self::CHECK_GROUP);
+            }
+
             return;
         }
 
-        $at = time() + (int) max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $past / 4);
+        $next = wp_next_scheduled(self::CHECK_HOOK, [(int) $order_id]);
+        if ($next === false || $next > $at) {
+            wp_schedule_single_event($at, self::CHECK_HOOK, [(int) $order_id]);
+        }
+    }
+
+    /**
+     * Another read-back soon, after one that could not be done; further
+     * apart the longer ago the newest page ended. For three days after it,
+     * or, for a payment watched ({@see on_watch()}), for as long as it is
+     * watched: a read that fails then is the only one left.
+     */
+    private static function check_again($order_id)
+    {
         try {
-            if (function_exists('as_schedule_single_action')) {
-                $args = ['order_id' => $order_id];
-                // Not as_next_scheduled_action(): it answers for the check that is running now.
-                $sooner = as_get_scheduled_actions([
-                    'hook' => self::CHECK_HOOK, 'args' => $args, 'group' => self::CHECK_GROUP, 'status' => ActionScheduler_Store::STATUS_PENDING,
-                    'date' => $at, 'date_compare' => '<=', 'per_page' => 1,
-                ], 'ids');
-                if (! $sooner) {
-                    as_schedule_single_action($at, self::CHECK_HOOK, $args, self::CHECK_GROUP);
-                }
-
-                return;
-            }
-
-            $next = wp_next_scheduled(self::CHECK_HOOK, [$order_id]);
-            if ($next === false || $next > $at) {
-                wp_schedule_single_event($at, self::CHECK_HOOK, [$order_id]);
+            $past = time() - (int) edd_get_order_meta($order_id, self::META_EXPIRES, true);
+            if (self::on_watch($order_id)) {
+                self::watch($order_id, $past);
+            } elseif ($past < self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
+                self::add_check($order_id, time() + self::back_off($past, DAY_IN_SECONDS));
             }
         } catch (Throwable $e) {
             Orboni_EDD_Log::error(sprintf('Order %d: another check could not be scheduled: %s', $order_id, $e->getMessage()));
         }
+    }
+
+    /**
+     * A payment on its way, held for review, or part paid on a page still
+     * open, for an order that still waits: read back again, further apart
+     * the longer ago its page ended, for 14 days, so the order follows it
+     * once it is final even when no webhook comes.
+     *
+     * @param  array<string, mixed>  $session  as just applied
+     */
+    private static function keep_watching($order_id, array $session)
+    {
+        if (! self::watched((string) ($session['status'] ?? ''), (string) ($session['payment_status'] ?? ''))) {
+            return;
+        }
+        try {
+            $order = self::fresh($order_id);
+            if (! $order || ! self::belongs($order_id, $session) || ! self::waits($order)) {
+                return;
+            }
+            self::watch($order_id, time() - (int) ($session['expires_at'] ?? 0));
+        } catch (Throwable $e) {
+            Orboni_EDD_Log::error(sprintf('Order %d: the next check of session %s could not be scheduled: %s', $order_id, (string) ($session['id'] ?? ''), $e->getMessage()));
+        }
+    }
+
+    /** A page in that state is watched: money on its way, held, or part paid while it is open. */
+    private static function watched($status, $payment)
+    {
+        return in_array($payment, ['processing', 'held'], true) || ($payment === 'partially_paid' && $status === 'open');
+    }
+
+    /**
+     * It still waits for a payment of its pages: none paid it, and it is in
+     * a status a payment completes.
+     *
+     * @param  Order  $order
+     *
+     * @throws RuntimeException when its transaction could not be read
+     */
+    private static function waits($order)
+    {
+        return self::paid_by((int) $order->id) === ''
+            && in_array($order->status, array_merge(edd_recoverable_order_statuses(), ['processing', 'on_hold']), true);
+    }
+
+    /** One of the order's pages, as last applied, is watched, and the order still waits for it. */
+    private static function on_watch($order_id)
+    {
+        foreach (self::states($order_id) as $state) {
+            [$status, $payment] = explode(':', (string) $state) + ['', ''];
+            if (self::watched($status, $payment)) {
+                try {
+                    $order = self::fresh($order_id);
+
+                    return $order !== null && self::waits($order);
+                } catch (Throwable $e) {
+                    // Not read now: as it was last seen.
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The next read-back of a watched payment, `$since` seconds after its
+     * page ended (the newest page, after a read that failed): until
+     * WATCH_DAYS after it.
+     *
+     * @throws Throwable when Action Scheduler cannot save it
+     */
+    private static function watch($order_id, $since)
+    {
+        if ($since < self::WATCH_DAYS * DAY_IN_SECONDS) {
+            self::add_check($order_id, time() + self::back_off($since, self::WATCH_LONGEST * MINUTE_IN_SECONDS));
+        }
+    }
+
+    /**
+     * An order that became Failed or Abandoned, or went to the trash: its
+     * pages are closed ({@see close_pages()}). Easy Digital Downloads has no
+     * Cancelled, so these are its statuses for an order that will not be
+     * paid, whoever sets them. Not when this plugin abandons it because its
+     * page ran out with nothing paid: Orboni then completes a payment that
+     * arrives late, and the order follows it.
+     */
+    public static function given_up($old_status, $new_status, $order_id)
+    {
+        $order_id = (int) $order_id;
+        if (! in_array((string) $new_status, self::GIVEN_UP, true) || (string) $old_status === (string) $new_status || $order_id === self::$running_out) {
+            return;
+        }
+        self::close_pages($order_id, (string) $new_status, true);
+    }
+
+    /**
+     * About to be deleted for good: its pages are closed while its meta is
+     * still there. Only logged: the order, and its notes, are going.
+     *
+     * @param  int  $order_id
+     */
+    public static function destroying($order_id)
+    {
+        self::close_pages((int) $order_id, 'deleted', false);
+    }
+
+    /**
+     * The pages of an order that no longer waits for them, closed at Orboni
+     * while they may still be paid. That is while one is open, and for a
+     * day after it expired: Orboni completes a payment that arrives that
+     * late, which would complete the order. Closed, what arrives is held for
+     * the store's review in the Orboni dashboard, which puts the order On
+     * Hold. A page paid meanwhile stays paid: the webhook or a check says so
+     * on the order.
+     *
+     * A payment already on a page is never turned into one held for review:
+     * on its way, part paid while the page is open, or paid and not recorded
+     * here yet, the page is left as it is, and a note says so. So is a
+     * payment held already (it has its note). Easy Digital Downloads tells
+     * its listeners after the change, so this is all that can be done for
+     * it.
+     *
+     * It is asked inside the request that changes the order: each page is
+     * asked once, with a short wait, and once Orboni is not reached no other
+     * page of this request is asked (a page that cannot be read is never
+     * closed unread; a note says to check it). A page this site last saw
+     * paid, or run out, of an order whose newest page ended more than
+     * LATE_HOURS ago, is not asked about: Easy Digital Downloads abandons
+     * every week-old pending order weekly, and that sends nothing to Orboni.
+     *
+     * @param  string  $why  for the log: the order's new status, or "deleted"
+     * @param  bool  $noted  whether the order takes notes: not while it is deleted
+     */
+    private static function close_pages($order_id, $why, $noted)
+    {
+        $secret = Orboni_EDD_Gateway::secret_key();
+        if ($secret === '' || isset(self::$closing[$order_id])) {
+            return;
+        }
+        self::$closing[$order_id] = true;
+
+        $api = new Orboni_EDD_Api($secret, true);
+        $states = self::states($order_id);
+        $ended = (int) edd_get_order_meta($order_id, self::META_EXPIRES, true) < time() - self::LATE_HOURS * HOUR_IN_SECONDS;
+        foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $id) {
+            $seen = (string) ($states[$id] ?? '');
+            $was = explode(':', $seen)[0];
+            if ($was === 'complete' || ($ended && $was !== '' && $was !== 'open')) {
+                continue;
+            }
+            try {
+                $session = $api->get_session($id);
+                if (is_wp_error($session)) {
+                    // Orboni has no such page: nothing can be paid on it. Otherwise it is not closed
+                    // unread, as it may have money on its way; nothing asks again.
+                    if (! Orboni_EDD_Api::not_found($session)) {
+                        Orboni_EDD_Log::error(sprintf('Order %d: %s, but session %s could not be read, so it was not closed: %s', $order_id, $why, $id, $session->get_error_message()));
+                        if ($noted) {
+                            edd_insert_payment_note($order_id, sprintf(
+                                /* translators: %s: Orboni checkout session id */
+                                __('This order no longer waits for its payment, but its Orboni payment page %s could not be read, so it was not closed. Check it in the Orboni dashboard, and close it there unless a payment is on its way on it, so that money sent to it later is held for your review.', 'orboni-for-easy-digital-downloads'),
+                                $id
+                            ));
+                        }
+                    }
+
+                    continue;
+                }
+                if (self::moving($session, $seen)) {
+                    $said = sprintf('Order %d: %s, but money is on its way on session %s; it was not closed.', $order_id, $why, $id);
+                    if ($noted) {
+                        Orboni_EDD_Log::info($said);
+                        edd_insert_payment_note($order_id, sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('This order no longer waits for its payment, but money is on its way on its Orboni payment page %s, so the page was not closed. Check the payment in the Orboni dashboard.', 'orboni-for-easy-digital-downloads'),
+                            $id
+                        ));
+                    } else {
+                        // No note can say it: always in the log.
+                        Orboni_EDD_Log::error($said);
+                    }
+
+                    continue;
+                }
+                if (! self::payable($session)) {
+                    continue;
+                }
+
+                $closed = $api->expire_session($id);
+                if (is_wp_error($closed)) {
+                    if (! Orboni_EDD_Api::not_found($closed)) {
+                        Orboni_EDD_Log::error(sprintf('Order %d: %s, but session %s could not be closed: %s', $order_id, $why, $id, $closed->get_error_message()));
+                        if ($noted) {
+                            edd_insert_payment_note($order_id, sprintf(
+                                /* translators: %s: Orboni checkout session id */
+                                __('This order no longer waits for its payment, but its Orboni payment page %s could not be closed. Close it in the Orboni dashboard, so that money sent to it is held for your review.', 'orboni-for-easy-digital-downloads'),
+                                $id
+                            ));
+                        }
+                    }
+
+                    continue;
+                }
+                // Orboni answers a page it would not close as it is: only closed_at says it was.
+                if (! empty($closed['closed_at'])) {
+                    Orboni_EDD_Log::info(sprintf('Order %d: %s, so session %s was closed.', $order_id, $why, $id));
+                    if ($noted) {
+                        edd_insert_payment_note($order_id, sprintf(
+                            /* translators: %s: Orboni checkout session id */
+                            __('This order no longer waits for its payment: its Orboni payment page %s is closed, and money sent to it from now on is held for your review in the Orboni dashboard.', 'orboni-for-easy-digital-downloads'),
+                            $id
+                        ));
+                    }
+                }
+            } catch (Throwable $e) {
+                // A listener of Easy Digital Downloads': the change itself goes on.
+                Orboni_EDD_Log::error(sprintf('Order %d: %s, but session %s was not closed: %s', $order_id, $why, $id, $e->getMessage()));
+            }
+        }
+    }
+
+    /**
+     * A page Orboni may still complete a payment on: open, or expired less
+     * than LATE_HOURS ago, not closed and not held for review (Orboni does
+     * not close one held: it answers it unchanged).
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function payable(array $session)
+    {
+        $status = (string) ($session['status'] ?? '');
+
+        return $status === 'open' || ($status === 'expired' && empty($session['closed_at']) && empty($session['needs_review'])
+            && (int) ($session['expires_at'] ?? 0) > time() - self::LATE_HOURS * HOUR_IN_SECONDS);
+    }
+
+    /**
+     * Money on the page that closing it would turn into a payment held for
+     * review: on its way, part paid while the page is open, or paid and not
+     * recorded on the order yet.
+     *
+     * @param  array<string, mixed>  $session
+     * @param  string  $seen  the page's state as last applied
+     */
+    private static function moving(array $session, $seen)
+    {
+        $status = (string) ($session['status'] ?? '');
+        $payment = (string) ($session['payment_status'] ?? '');
+
+        return $payment === 'processing' || ($payment === 'partially_paid' && $status === 'open')
+            || (self::state($session) === 'complete:paid' && $seen !== 'complete:paid');
     }
 
     /** A scheduled read-back: the order's pages, the oldest first. */
@@ -554,8 +872,14 @@ class Orboni_EDD_Order_Sync
         // A newer session (the buyer came back and pressed Purchase again) still counts, and so does another gateway.
         $waits = (string) edd_get_order_meta($order_id, Orboni_EDD_Gateway::META_SESSION, true) === $id
             && $order->gateway === Orboni_EDD_Gateway::ID;
-        if ($status === 'expired' && $waits && ($order->status === 'pending' || $gone)) {
-            self::move($order, 'abandoned', __('The Orboni payment page expired with nothing paid.', 'orboni-for-easy-digital-downloads'));
+        // A page closed by hand (its back link, the dashboard) leaves the order to be paid again, or another way.
+        if ($status === 'expired' && empty($session['closed_at']) && $waits && ($order->status === 'pending' || $gone)) {
+            self::$running_out = $order_id;
+            try {
+                self::move($order, 'abandoned', __('The Orboni payment page expired with nothing paid.', 'orboni-for-easy-digital-downloads'));
+            } finally {
+                self::$running_out = 0;
+            }
         } elseif ($gone) {
             self::move($order, 'pending', __('The payment that was on its way is no longer on the chain: nothing is paid yet.', 'orboni-for-easy-digital-downloads'));
         }

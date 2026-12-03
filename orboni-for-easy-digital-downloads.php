@@ -4,7 +4,7 @@
  * Plugin Name:       Orboni for Easy Digital Downloads
  * Plugin URI:        https://orboni.com/docs/easy-digital-downloads
  * Description:       Accept crypto payments — USDT, USDC, BTC, ETH and more — straight to your own wallets. Orboni never holds your money.
- * Version:           1.0.3
+ * Version:           1.0.4
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  easy-digital-downloads
@@ -16,7 +16,7 @@
  */
 defined('ABSPATH') || exit;
 
-define('ORBONI_EDD_VERSION', '1.0.3');
+define('ORBONI_EDD_VERSION', '1.0.4');
 define('ORBONI_EDD_FILE', __FILE__);
 define('ORBONI_EDD_DIR', plugin_dir_path(__FILE__));
 
