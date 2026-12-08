@@ -2,9 +2,9 @@
 Contributors: orboni
 Tags: crypto, cryptocurrency, usdt, bitcoin, easy digital downloads
 Requires at least: 6.5
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.4
+Stable tag: 1.0.5
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,9 +32,11 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 
 **Built for real orders**
 
-* Underpaid and reversed payments, and payments held for your review, put the order On Hold with a note, so no access is given by mistake. An overpaid order is completed, and its note says how much arrived.
-* A buyer who comes back and presses Purchase again gets the same payment page while it has more than five minutes left, and a fresh one after that; an order left unpaid can be taken up again. If a payment has already arrived or is on its way, they see that order instead, or the page that asks for the rest of a part payment.
-* The payment page's back link closes that page, so a buyer who goes back to pay another way cannot pay it as well. An order marked Failed or Abandoned, moved to the trash or deleted has its payment pages closed at Orboni while they could still be paid, so money sent to one later is held for your review instead of completing the order. A page with a payment already on its way is left open, and a note asks you to check it in the Orboni dashboard.
+* Underpaid and reversed payments, and payments held for your review, put the order On Hold with a note, so no access is given by mistake. If money on its way, held, part paid, or paid short of a total that grew since, then leaves the chain or is never confirmed, the order is Pending again, or Abandoned once its payment page has run out, and you get an email. An overpaid order is completed, and its note says how much arrived.
+* A paid order set back to another status gets a note and an email: from its screen, as one opened before the payment and saved after it does, asking you to set it back; by another change, asking you to check it.
+* Once an order is paid, through Orboni, another payment method or by hand, its other payment pages are closed while nobody has begun paying them, so it cannot be paid twice. A page where the buyer has chosen a coin, or with money on its way, stays open: if it is paid as well, a note and an email ask you to send that payment back (an order you completed by hand takes it as its payment instead, with a note). Money held for your review or part paid on another page of a paid order, and more money after it was paid that Orboni's webhook reports, get a note and an email too. Part of a payment on a page that would still pay the order (one you completed by hand, or one whose money left the chain) is said as such: the page asks the buyer for the rest, and nothing is to be sent back yet.
+* A buyer who comes back and presses Purchase again gets the same payment page while it has more than five minutes left, or whatever time it has left once they have chosen a coin on it, and a fresh one after that, or one for a cart that changed, which closes the page it replaces while nobody has begun paying it; an order left unpaid can be taken up again. If a payment has already arrived or is on its way, they see that order instead, or the page that asks for the rest of a part payment.
+* The payment page's back link closes that page while nothing is paid and no coin is chosen on it, so a buyer who goes back to pay another way cannot pay it as well. A page where the buyer has chosen a coin is left open, since they may have sent the payment from an exchange, and a note says so. Orboni's payment page chooses the coin by itself when it offers a single coin on a single network, so then the back link leaves the page open. An order marked Failed or Abandoned, moved to the trash or deleted has its payment pages closed at Orboni while they could still be paid, so money sent to one later is held for your review instead of completing the order. A page with a payment already on its way is left open, and a note asks you to check it in the Orboni dashboard.
 * Test keys let you try the whole flow before you take real payments.
 
 Your store can sell in US dollars, euros, pounds, Swiss francs, złoty, Czech koruna, forints, lei, Danish, Swedish and Norwegian kroner, Icelandic krónur, lira, yen, won, yuan, Hong Kong and Singapore dollars, rupees, rupiah, ringgit, pesos (Philippine and Mexican), baht, shekels, Australian, New Zealand and Canadian dollars, reais, rand, hryvnias, Argentine and Chilean pesos, dirhams, riyals, Taiwan dollars and đồng. Orboni turns the price into dollars at the rate of the day (the European Central Bank's, or the market's for a currency the ECB does not publish), and the buyer pays that in the coin they pick. A payment is worth at least $1.
@@ -80,7 +82,7 @@ This plugin connects to Orboni (https://orboni.com), the payment service it exis
 
 * **When a buyer presses Purchase with "Crypto"**, the plugin sends Orboni the order's total and currency, the order's items and number, your store's name, the buyer's email address, the buyer's language, the addresses to return the buyer to, the order's id and a short hash of your site's address (to tell your stores apart). Orboni uses them to draw the payment page and to send the buyer a receipt.
 * **When the buyer returns or presses Purchase again, when a webhook arrives, and in scheduled checks**, the plugin asks Orboni for the payment's status by its session id. The checks run after the payment page is opened and after it expires, until a day after it expires; while a payment is on its way or held for your review, for up to 14 days; for two days after the order is paid or taken back; and again later when one could not be finished, until three days after the page expires.
-* **When the buyer leaves the payment page by its back link**, the plugin asks Orboni to close that page by its session id, so it can no longer be paid. **When an order is marked Failed or Abandoned, moved to the trash or deleted**, the plugin reads its payment pages (not one it last saw paid, or run out more than a day ago) and asks Orboni to close each that could still be paid and has no payment on its way.
+* **When the buyer leaves the payment page by its back link**, the plugin asks Orboni to close that page by its session id while nothing is paid and no coin is chosen on it, so it can no longer be paid. **When an order is paid, or a new payment page replaces one for a cart that changed**, the plugin reads the order's other payment pages (not one it last saw paid or run out) and asks Orboni to close each that is open with nothing paid and no coin chosen. **When an order is marked Failed or Abandoned, moved to the trash or deleted**, the plugin reads its payment pages (not one it last saw paid, or run out more than a day ago) and asks Orboni to close each that could still be paid and has no payment on its way.
 * **Orboni sends your store webhooks** about the payment to `/wp-json/orboni-edd/v1/webhook`, signed with your endpoint's secret.
 * The buyer pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -94,6 +96,15 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with Orboni's notes.
 
 == Changelog ==
+
+= 1.0.5 =
+* When money that was on its way, held for your review, part paid, or paid short of a total that grew since, leaves the chain or is never confirmed, the order no longer stays On Hold or Processing for good: it is Pending again, or Abandoned once its payment page has run out, as an unpaid order is. A note says what happened, and you get an email.
+* The payment page's back link no longer closes a page where the buyer has chosen a coin, since they may have sent the payment from an exchange (it stays open, with a note, once), nor one past its time. Pressing Purchase again goes back to a page with a coin chosen instead of opening a second one beside it.
+* A payment page of another site or another order (in a copy of your site's database, say) is never closed from your store.
+* A paid order set back to another status gets a note and an email: from its screen, as one opened before the payment and saved after it does, asking you to set it back; by another change, asking you to check it.
+* Long product names are shortened for the payment page without PHP's mbstring extension, which WordPress does not require.
+* Once an order is paid (through Orboni, another payment method or by hand), its other payment pages are closed while nobody has begun paying them, and so is a page replaced for a cart that changed, so the order cannot be paid twice. A page where the buyer has chosen a coin, or with money on its way, stays open.
+* A second payment on an order already paid ("paid as well"), more money after it was paid (as Orboni's webhook reports it), and money held for your review or part paid on another of its payment pages now email you too, besides the note on the order. Part of a payment on a page that would still pay the order is said as such, with nothing to send back yet.
 
 = 1.0.4 =
 * The buyer's way back from the payment page names that page, and it is read first. While it can still be paid, the buyer is sent back to it, never to a newer one, and the cart is kept.

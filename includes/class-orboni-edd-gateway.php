@@ -347,7 +347,9 @@ class Orboni_EDD_Gateway
         // Pay pressed again for the same amount: the session still open is reused,
         // unless it has run out or is about to (REUSE_MIN_SECONDS).
         $existing = (string) edd_get_order_meta($order_id, self::META_SESSION, true);
-        if ($existing !== '' && (int) edd_get_order_meta($order_id, self::META_AMOUNT, true) === $amount) {
+        // The buyer took the order up again with another cart: its page asks another amount.
+        $changed = $existing !== '' && (int) edd_get_order_meta($order_id, self::META_AMOUNT, true) !== $amount;
+        if ($existing !== '' && ! $changed) {
             $session = self::$read[$existing] ?? $api->get_session($existing);
             // A page that could not be read may still be open, or paid: no second one beside it.
             if (is_wp_error($session) && ! Orboni_EDD_Api::not_found($session)) {
@@ -356,7 +358,8 @@ class Orboni_EDD_Gateway
 
                 return '';
             }
-            if (self::reusable($session)) {
+            // A coin chosen on it: the buyer may be paying it, so it is never replaced, whatever time it has left.
+            if (self::reusable($session) || (Orboni_EDD_Order_Sync::picking($order_id, $session) && is_string($session['url'] ?? null))) {
                 return $session['url'];
             }
         }
@@ -422,6 +425,11 @@ class Orboni_EDD_Gateway
             $session['id']
         ));
         Orboni_EDD_Order_Sync::schedule($order_id, $expires);
+        // The page this one replaced for a cart that changed: closed once the request ends, while nobody may be paying it.
+        // One replaced as it was about to run out is left to run out: a buyer may still pay an older page.
+        if ($changed && $existing !== $session['id']) {
+            Orboni_EDD_Order_Sync::close_later($order_id, 'replaced', [$existing]);
+        }
 
         Orboni_EDD_Log::info(sprintf('Order %d: session %s for %s.', $order_id, $session['id'], self::format_minor($amount, $currency)));
 
@@ -510,11 +518,13 @@ class Orboni_EDD_Gateway
 
     /**
      * The payment page's back link (`?orboni-back=<order>`, on the
-     * checkout): the page the buyer left is closed at Orboni while nothing
-     * is paid on it, so it cannot be paid after the buyer has chosen to pay
-     * again or another way, and the buyer is at the checkout with the cart
-     * still full. That page alone: the order's others are left as they are.
-     * Money already on its way or arrived goes to the order's own page.
+     * checkout): the page the buyer left is closed at Orboni while nobody
+     * may be paying it (this order's, open, nothing paid, within its time,
+     * no coin chosen on it), so it cannot be paid after the buyer has chosen
+     * to pay again or another way, and the buyer is at the checkout with the
+     * cart still full. That page alone: the order's others are left as they
+     * are. A page with a coin chosen is left open, with a note. Money
+     * already on its way or arrived goes to the order's own page.
      */
     public static function on_back()
     {
@@ -539,7 +549,16 @@ class Orboni_EDD_Gateway
         $session = null;
         if (self::secret_key() !== '' && ! self::is_paid_status($order->status)) {
             [, $session] = Orboni_EDD_Order_Sync::sync($order_id, $id);
-            if ($session !== null && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
+            if (Orboni_EDD_Order_Sync::picking($order_id, $session)) {
+                if (Orboni_EDD_Order_Sync::spare($order_id, $id)) {
+                    edd_insert_payment_note($order_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The buyer went back from the Orboni payment page (session %s) after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still completes this order.', 'orboni-for-easy-digital-downloads'),
+                        $id
+                    ));
+                }
+            } elseif (Orboni_EDD_Order_Sync::untouched($order_id, $session)) {
+                // Nobody may be paying it: closed, so it cannot be paid after the buyer chose to pay again or another way.
                 $closed = (new Orboni_EDD_Api(self::secret_key()))->expire_session($id);
                 if (is_wp_error($closed)) {
                     Orboni_EDD_Log::error(sprintf('Order %d: the buyer went back, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
@@ -849,7 +868,11 @@ class Orboni_EDD_Gateway
         return implode(', ', array_filter($names));
     }
 
-    /** At most `$max` characters, cut at a word with an ellipsis. */
+    /**
+     * At most `$max` characters, cut at a word with an ellipsis. Only the
+     * multibyte functions WordPress provides without mbstring
+     * (`mb_strlen()`, `mb_substr()`); the space looked for is one byte.
+     */
     private static function fit($text, $max)
     {
         $text = trim((string) preg_replace('/\s+/u', ' ', (string) $text), " \t\n\r\0\x0B");
@@ -857,9 +880,9 @@ class Orboni_EDD_Gateway
             return $text;
         }
         $cut = mb_substr($text, 0, $max - 1);
-        $space = mb_strrpos($cut, ' ');
-        if ($space !== false && $space > $max / 2) {
-            $cut = mb_substr($cut, 0, $space);
+        $space = strrpos($cut, ' ');
+        if ($space !== false && mb_strlen(substr($cut, 0, $space)) > $max / 2) {
+            $cut = substr($cut, 0, $space);
         }
 
         return rtrim($cut, ' ,.;:').'…';
