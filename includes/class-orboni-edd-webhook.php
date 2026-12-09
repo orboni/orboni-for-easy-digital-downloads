@@ -85,6 +85,8 @@ class Orboni_EDD_Webhook
             return self::answer(200, 'ignored');
         }
 
+        // Orboni waits for the answer: what paying the order would close is closed apart from it.
+        Orboni_EDD_Order_Sync::answering();
         [$result] = Orboni_EDD_Order_Sync::sync($order_id, $id, $type, (string) ($event['id'] ?? ''));
         Orboni_EDD_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $order_id, $result));
 
