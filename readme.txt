@@ -4,7 +4,7 @@ Tags: crypto, cryptocurrency, usdt, bitcoin, easy digital downloads
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.6
+Stable tag: 1.0.7
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -34,8 +34,9 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 
 * Underpaid and reversed payments, and payments held for your review, put the order On Hold with a note, so no access is given by mistake. If money on its way, held, part paid, or paid short of a total that grew since, then leaves the chain or is never confirmed, the order is Pending again, or Abandoned once its payment page has run out, and you get an email. Such money on another payment page of a paid order, or on an order that is refunded or in the trash, gets a note and an email too, and the order is left as it is. An overpaid order is completed, and its note says how much arrived.
 * An order paid through Orboni and then set back to another status gets a note and an email: saved from an order screen opened before the payment, asking you to set it back; changed on its screen otherwise, saying so; by another change, asking you to check it. Easy Digital Downloads' weekly clean-up of week-old pending orders never abandons such an order.
+* An order whose payment page runs out with nothing paid is Abandoned, but not while the buyer may still be paying: when they had chosen a coin on that page, or on another payment page of the same order, the order stays Pending until an hour after that page's end, with a note, since a payment sent from an exchange can take that long to be seen.
 * Once an order is paid, through Orboni, another payment method or by hand, its other payment pages are closed while nobody has begun paying them, so it cannot be paid twice. They are closed after your store has answered: when Orboni's webhook paid the order, by a background task a minute later (Action Scheduler, or WP-Cron where there is none). A page where the buyer has chosen a coin, or with money on its way, stays open: if it is paid as well, a note and an email ask you to send that payment back (an order you completed by hand takes it as its payment instead, with a note). Money held for your review or part paid on another page of a paid order, and more money after it was paid that Orboni's webhook reports, get a note and an email too. Part of a payment on a page that would still pay the order (one you completed by hand, or one whose money left the chain) is said as such: the page asks the buyer for the rest, and nothing is to be sent back yet.
-* A buyer who comes back and presses Purchase again gets the same payment page while it has more than five minutes left, or whatever time it has left once they have chosen a coin on it, and a fresh one after that, or one for a cart that changed, which closes the page it replaces while nobody has begun paying it; an order left unpaid can be taken up again. If a payment has already arrived or is on its way, they see that order instead, or the page that asks for the rest of a part payment.
+* A buyer who comes back and presses Purchase again gets the same payment page while it has more than five minutes left, or whatever time it has left once they have chosen a coin on it, and a fresh one after that, or one for a cart that changed, which closes the page it replaces while nobody has begun paying it; an order left unpaid can be taken up again. If a payment has already arrived or is on its way, they see that order instead, or the page that asks for the rest of a part payment while it asks what the order comes to now. A buyer coming back from a payment page is never sent back to one that asks less than the order's total.
 * The payment page's back link closes that page while nothing is paid and no coin is chosen on it, so a buyer who goes back to pay another way cannot pay it as well. A page where the buyer has chosen a coin is left open, since they may have sent the payment from an exchange, and a note says so. Orboni's payment page chooses the coin by itself when it offers a single coin on a single network, so then the back link leaves the page open. An order marked Failed or Abandoned, moved to the trash or deleted has its payment pages closed at Orboni while they could still be paid, so money sent to one later is held for your review instead of completing the order. A page with a payment already on its way is left open, and a note asks you to check it in the Orboni dashboard. When an order is marked Failed or Abandoned by anything but someone who manages your orders (the buyer's own failure page, Easy Digital Downloads' scheduled clean-up, another plugin), a page where the buyer has chosen a coin stays open, with a note, and is closed an hour after its end unless money is on its way on it. An order in the trash stays there whatever arrives on its pages: a note says what arrived, and money to send back emails you.
 * Test keys let you try the whole flow before you take real payments.
 
@@ -96,6 +97,13 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with Orboni's notes.
 
 == Changelog ==
+
+= 1.0.7 =
+* Payment pages are now marked with your site's home address as saved in WordPress, not as a language plugin (WPML's language folders, say) or a request over https gives it, so a payment made while the buyer browsed in another language is still recognised as your store's. Pages made by earlier versions are still recognised.
+* An order whose payment page runs out with nothing paid is no longer abandoned while the buyer may still be paying: a page where they had chosen a coin, the one that ran out or another page of the same order, keeps the order Pending until an hour after that page's end, with a note. A page closed or held for review in the Orboni dashboard does not hold it.
+* A buyer coming back from a payment page, or pressing Purchase again after part of a payment, is no longer sent back to a page that asks less than the order now totals.
+* What the buyer is told on coming back is true of the order: an order you set back after its payment says the payment was received, one you put On Hold with nothing paid says the payment has not been seen yet, and one whose payment left the chain says it did not go through.
+* When your site cannot send an email to its admin (a mailer that refuses it), the log says it could not be sent, instead of saying it was emailed.
 
 = 1.0.6 =
 * An order paid through Orboni and then set back to Pending (by an order screen opened before the payment, say) is no longer abandoned by Easy Digital Downloads' weekly clean-up of week-old pending orders.

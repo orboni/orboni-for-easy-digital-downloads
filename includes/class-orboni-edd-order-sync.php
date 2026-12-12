@@ -22,7 +22,8 @@ defined('ABSPATH') || exit;
  * - expired with nothing paid → Abandoned, if it is still the order's own
  *   session, it ran out by itself (not closed by its back link) and the order
  *   still waits for it; the buyer can take it up again, and a payment that
- *   arrives late still completes it;
+ *   arrives late still completes it. Not while a coin chosen on it, or on
+ *   another of its pages, may still bring the payment ({@see holds()});
  * - Failed, Abandoned, trashed or deleted for good otherwise (an admin, Easy
  *   Digital Downloads' own clean-up, another plugin) → its pages that can
  *   still be paid, with no money on its way, are closed at Orboni ({@see
@@ -49,6 +50,14 @@ defined('ABSPATH') || exit;
  */
 class Orboni_EDD_Order_Sync
 {
+    /**
+     * An order whose current page ran out unpaid while a page with a coin
+     * chosen on it may still bring its payment ({@see holds()}): that current
+     * page, judged again by the next read, and each page that held it, with
+     * its end as last known: ["page" => id, "by" => [id => end]].
+     */
+    public const META_HELD = '_orboni_held';
+
     /** What was last applied, by page: "status:payment_status". The same state twice adds no second note. */
     public const META_STATE = '_orboni_state';
 
@@ -186,6 +195,12 @@ class Orboni_EDD_Order_Sync
 
     private static $hooked = false;
 
+    /** @var array<string, array<string, mixed>|false> the pages read in this request (false: Orboni has no such page) */
+    private static $seen = [];
+
+    /** @var bool whether this request is a scheduled read-back, which reads every page of the order */
+    private static $checking = false;
+
     public static function register()
     {
         add_action(self::CHECK_HOOK, [self::class, 'check']);
@@ -314,6 +329,14 @@ class Orboni_EDD_Order_Sync
             }
 
             $read = (new Orboni_EDD_Api(Orboni_EDD_Gateway::secret_key()))->get_session($session_id);
+            if (! is_wp_error($read)) {
+                self::$seen[(string) $session_id] = $read;
+            } elseif (Orboni_EDD_Api::not_found($read)) {
+                self::$seen[(string) $session_id] = false;
+            } else {
+                // Not read now: an earlier read in this process says nothing of it any more ({@see holds()}).
+                unset(self::$seen[(string) $session_id]);
+            }
             if (is_wp_error($read) && Orboni_EDD_Api::not_found($read)) {
                 // Not this key's (test and live switched, a site moved): asking again finds no more.
                 Orboni_EDD_Log::error(sprintf('Order %d: Orboni has no session %s for this key.', $order_id, $session_id));
@@ -756,7 +779,7 @@ class Orboni_EDD_Order_Sync
         $order = edd_get_order($order_id);
         $number = $order ? (string) $order->get_number() : (string) $order_id;
         try {
-            wp_mail((string) get_option('admin_email'), sprintf(
+            $sent = wp_mail((string) get_option('admin_email'), sprintf(
                 /* translators: 1: site name, 2: order number */
                 __('[%1$s] A crypto payment needs your attention: order %2$s', 'orboni-for-easy-digital-downloads'),
                 wp_specialchars_decode((string) get_bloginfo('name'), ENT_QUOTES),
@@ -767,8 +790,14 @@ class Orboni_EDD_Order_Sync
                 admin_url('edit.php?post_type=download&page=edd-payment-history&view=view-order-details&id='.$order_id)
             )."\n");
         } catch (Throwable $e) {
-            // Another plugin's mailer: the note says it all the same.
-            Orboni_EDD_Log::error(sprintf('Order %d: the email to the site\'s admin failed: %s', $order_id, $e->getMessage()));
+            // Another plugin's mailer: the note says it all the same, and it is not tried again.
+            Orboni_EDD_Log::error(sprintf('Order %d: the email to the site\'s admin could not be sent (%s): %s', $order_id, $reason, $e->getMessage()));
+
+            return false;
+        }
+        if (! $sent) {
+            // The site's mailer refused it: the note says it all the same, and it is not tried again.
+            Orboni_EDD_Log::error(sprintf('Order %d: the email to the site\'s admin could not be sent (%s).', $order_id, $reason));
 
             return false;
         }
@@ -1153,8 +1182,15 @@ class Orboni_EDD_Order_Sync
             return;
         }
 
-        foreach (array_slice(self::sessions((int) $order_id), -self::PAGES_READ) as $id) {
-            self::sync((int) $order_id, $id);
+        self::$checking = true;
+        // Each read-back judges the pages by its own reads, also when one process runs several.
+        self::$seen = [];
+        try {
+            foreach (array_slice(self::sessions((int) $order_id), -self::PAGES_READ) as $id) {
+                self::sync((int) $order_id, $id);
+            }
+        } finally {
+            self::$checking = false;
         }
         self::close_kept((int) $order_id);
         self::close_spared((int) $order_id);
@@ -1588,6 +1624,11 @@ class Orboni_EDD_Order_Sync
             return;
         }
 
+        if ($order->status !== 'pending' && self::held_page($order_id) !== '') {
+            // Paid, taken up, moved by hand or in the trash: nothing holds it from being abandoned any more.
+            edd_delete_order_meta($order_id, self::META_HELD);
+        }
+
         $paid_by = self::paid_by($order_id);
         if ($paid_by !== '') {
             self::follow($order, $paid_by, $session, $event);
@@ -1595,8 +1636,15 @@ class Orboni_EDD_Order_Sync
             return;
         }
 
+        if (($session['status'] ?? '') === 'open' && ! empty($session['payment']) && (int) ($session['expires_at'] ?? 0) <= time()
+            && (string) edd_get_order_meta($order_id, Orboni_EDD_Gateway::META_SESSION, true) === $id) {
+            // Its current page, held open past its time with a coin chosen: its end as kept is no sooner than it is looked at again ({@see holds()}).
+            edd_update_order_meta($order_id, self::META_EXPIRES, max((int) edd_get_order_meta($order_id, self::META_EXPIRES, true), self::spare_end($session)));
+        }
+
         $state = self::state($session);
-        if ((self::states($order_id)[$id] ?? '') === $state) {
+        // A page that ran out while a coin chosen held the order is judged again, until the order is let go.
+        if ((self::states($order_id)[$id] ?? '') === $state && ! ($state === 'expired:unpaid' && self::held_page($order_id) === $id)) {
             return;
         }
 
@@ -1692,17 +1740,19 @@ class Orboni_EDD_Order_Sync
 
             return;
         }
-        if (self::elsewhere($order_id, $id)) {
-            return;
+        if (! self::elsewhere($order_id, $id)) {
+            // A newer session (the buyer came back and pressed Purchase again) still counts, and so does another gateway.
+            $waits = (string) edd_get_order_meta($order_id, Orboni_EDD_Gateway::META_SESSION, true) === $id
+                && $order->gateway === Orboni_EDD_Gateway::ID;
+            // A page closed by hand (its back link, the dashboard) leaves the order to be paid again, or another way.
+            if ($status === 'expired' && empty($session['closed_at']) && $waits && $order->status === 'pending') {
+                if (self::holds($order, $session) !== '') {
+                    return;
+                }
+                self::abandon($order, __('The Orboni payment page expired with nothing paid.', 'orboni-for-easy-digital-downloads'));
+            }
         }
-
-        // A newer session (the buyer came back and pressed Purchase again) still counts, and so does another gateway.
-        $waits = (string) edd_get_order_meta($order_id, Orboni_EDD_Gateway::META_SESSION, true) === $id
-            && $order->gateway === Orboni_EDD_Gateway::ID;
-        // A page closed by hand (its back link, the dashboard) leaves the order to be paid again, or another way.
-        if ($status === 'expired' && empty($session['closed_at']) && $waits && $order->status === 'pending') {
-            self::abandon($order, __('The Orboni payment page expired with nothing paid.', 'orboni-for-easy-digital-downloads'));
-        }
+        self::let_go_held($order_id, $id);
     }
 
     /**
@@ -1728,12 +1778,18 @@ class Orboni_EDD_Order_Sync
         $said = self::vanished_text($id);
 
         $ran_out = null;
+        $current = null;
         if (! self::elsewhere($order_id, $id) && in_array($order->status, ['pending', 'processing', 'on_hold'], true)) {
-            $ran_out = self::ran_out($order, $session);
+            $ran_out = self::ran_out($order, $session, $current);
         }
-        if ($ran_out === true) {
+        // A coin chosen on that page, or another, may still bring the payment: the order waits for it again. Its other
+        // pages not read in this request: Pending until a read-back has read them, which abandons it or not.
+        $hold = $ran_out === true && is_array($current) ? self::holds($order, $current) : '';
+        if ($hold === 'unread' && $order->status !== 'pending') {
+            self::move($order, 'pending', $said.' '.__('The order\'s payment page has run out: the order is Pending until its other payment pages are read, and is abandoned then, as one whose page runs out unpaid is, unless a coin chosen on one of them may still bring the payment.', 'orboni-for-easy-digital-downloads'));
+        } elseif ($ran_out === true && $hold === '') {
             self::abandon($order, $said.' '.__('The order\'s payment page has run out, so the order was abandoned, as one whose page runs out unpaid is: the buyer can take it up again, and a payment that still arrives on the page completes it.', 'orboni-for-easy-digital-downloads'));
-        } elseif ($ran_out === false && $order->status !== 'pending') {
+        } elseif ($order->status !== 'pending' && ($ran_out === false || $hold === 'coin')) {
             self::move($order, 'pending', $said.' '.__('The order waits for its payment again.', 'orboni-for-easy-digital-downloads'));
         } else {
             edd_insert_payment_note($order_id, $said);
@@ -1749,11 +1805,12 @@ class Orboni_EDD_Order_Sync
      *
      * @param  Order  $order
      * @param  array<string, mixed>  $session  one of its pages, as just read
+     * @param  array<string, mixed>|null  $page  set to the current page, as read
      * @return bool|null
      *
      * @throws RuntimeException when that page could not be read
      */
-    private static function ran_out($order, array $session)
+    private static function ran_out($order, array $session, &$page = null)
     {
         $order_id = (int) $order->id;
         $current = (string) edd_get_order_meta($order_id, Orboni_EDD_Gateway::META_SESSION, true);
@@ -1773,6 +1830,178 @@ class Orboni_EDD_Order_Sync
         }
 
         return self::belongs($order_id, $page) && ($page['status'] ?? '') === 'expired' && empty($page['closed_at']);
+    }
+
+    /**
+     * An order whose current page ran out with nothing paid is not abandoned
+     * while a page with a coin chosen on it may still bring its payment: an
+     * address was shown there, and a transfer sent from an exchange may not
+     * be seen yet. That is the current page itself for an hour after its end
+     * (COIN_SECONDS), or another of the order's pages while it is open and
+     * for an hour after its end. Each end is the latest known: the one kept
+     * (the current page's when it was made, a holding page's as last seen)
+     * or Orboni's, and a page Orboni still shows open past its time ends no
+     * sooner than a quarter of an hour on ({@see spare_end()}).
+     *
+     * The other pages are judged as this request read them: a read-back
+     * reads them all, the oldest first, before the current one. Any other
+     * request (the webhook's asks Orboni nothing more) leaves a page it has
+     * not read to a read-back a minute on, and a read-back one it could not
+     * read to the next, while Orboni could still complete a payment on the
+     * current page.
+     *
+     * Held, the current page is judged again at its next read ({@see
+     * META_HELD}), a read-back is set for when the hold ends, and a note says
+     * so once a holding page.
+     *
+     * @param  Order  $order
+     * @param  array<string, mixed>  $current  the order's current page, as just read: run out, nothing paid
+     * @return string `coin` when a page with a coin chosen holds it, `unread` when only pages not read in this request
+     *                do, an empty string when nothing holds it
+     *
+     * @throws Throwable when the hold could not be kept or its read-back set
+     */
+    private static function holds($order, array $current)
+    {
+        $order_id = (int) $order->id;
+        $id = (string) ($current['id'] ?? '');
+        wp_cache_delete($order_id, 'edd_order_meta');
+        $kept = edd_get_order_meta($order_id, self::META_HELD, true);
+        $by = is_array($kept) && is_array($kept['by'] ?? null) ? array_map('intval', $kept['by']) : [];
+
+        $holders = [];
+        $ends = max((int) edd_get_order_meta($order_id, self::META_EXPIRES, true), (int) ($current['expires_at'] ?? 0), (int) ($by[$id] ?? 0));
+        if (self::coin_held($current, $ends)) {
+            $holders[$id] = $ends;
+        }
+        $unread = false;
+        foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $other) {
+            if ($other === $id) {
+                continue;
+            }
+            if (! array_key_exists($other, self::$seen)) {
+                $unread = true;
+
+                continue;
+            }
+            $page = self::$seen[$other];
+            if (! is_array($page) || ! self::belongs($order_id, $page)) {
+                continue;
+            }
+            $end = max(self::spare_end($page), (int) ($by[$other] ?? 0));
+            if (self::coin_held($page, $end)) {
+                $holders[$other] = $end;
+            }
+        }
+        $unread = $unread && $ends > time() - self::LATE_HOURS * HOUR_IN_SECONDS;
+
+        if ($holders === [] && ! $unread) {
+            if ($kept) {
+                edd_delete_order_meta($order_id, self::META_HELD);
+            }
+
+            return '';
+        }
+
+        $look = [];
+        foreach ($holders as $page => $end) {
+            $look[] = self::spare_look($end);
+            if (isset($by[$page])) {
+                continue;
+            }
+            Orboni_EDD_Log::info(sprintf('Order %d: its session %s ran out unpaid, but a coin is chosen on session %s; the order is not abandoned until an hour after that page\'s end.', $order_id, $id, $page));
+            edd_insert_payment_note($order_id, $page === $id
+                ? sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('Its Orboni payment page %s ran out with nothing paid, but a coin was chosen on it, so the order is not abandoned yet: the buyer may have sent the payment from an exchange, which can take a while to be seen. If nothing arrives on it, the order is abandoned an hour after the page\'s end.', 'orboni-for-easy-digital-downloads'),
+                    $page
+                )
+                : sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('Its newest Orboni payment page ran out with nothing paid, but a coin was chosen on its payment page %s, so the order is not abandoned yet: the buyer may be paying there, or have sent the payment from an exchange. If nothing arrives on it, the order is abandoned an hour after that page\'s end.', 'orboni-for-easy-digital-downloads'),
+                    $page
+                ));
+        }
+        if ($unread) {
+            Orboni_EDD_Log::info(sprintf('Order %d: its session %s ran out unpaid; it is abandoned only once its other pages are read.', $order_id, $id));
+            $look[] = time() + (self::$checking ? self::CHECK_AGAIN : 1) * MINUTE_IN_SECONDS;
+        }
+        edd_update_order_meta($order_id, self::META_HELD, ['page' => $id, 'by' => $holders + $by]);
+        self::add_check($order_id, max(min($look), time() + MINUTE_IN_SECONDS));
+
+        return $holders !== [] ? 'coin' : 'unread';
+    }
+
+    /**
+     * Whether money once on the order's current page left the chain or was
+     * never confirmed ({@see vanished()}). Money gone from an earlier page
+     * says nothing of a payment the buyer sent to a newer one.
+     */
+    public static function money_gone($order_id)
+    {
+        $current = (string) edd_get_order_meta((int) $order_id, Orboni_EDD_Gateway::META_SESSION, true);
+        $alerted = edd_get_order_meta((int) $order_id, self::META_ALERTED, true);
+        foreach (is_array($alerted) ? $alerted : [] as $reason) {
+            if ($current !== '' && strpos((string) $reason, 'vanished:'.$current.':') === 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * A page with a coin chosen on it and nothing paid that Orboni could
+     * still complete a payment on, open, or ended (`$ends`) less than an hour
+     * ago.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function coin_held(array $session, $ends)
+    {
+        return ! empty($session['payment']) && (string) ($session['payment_status'] ?? '') === 'unpaid'
+            && empty($session['closed_at']) && empty($session['needs_review'])
+            && (($session['status'] ?? '') === 'open' || (int) $ends + self::COIN_SECONDS > time());
+    }
+
+    /** The order's current page that a coin chosen held from being abandoned, to be judged again; an empty string when none. */
+    private static function held_page($order_id)
+    {
+        $kept = edd_get_order_meta((int) $order_id, self::META_HELD, true);
+
+        return is_array($kept) ? (string) ($kept['page'] ?? '') : '';
+    }
+
+    /** That page judged and nothing holds the order now: it is not judged again. */
+    private static function let_go_held($order_id, $id)
+    {
+        if (self::held_page($order_id) === (string) $id) {
+            edd_delete_order_meta((int) $order_id, self::META_HELD);
+        }
+    }
+
+    /** Whether a payment on one of the order's pages is recorded as its payment now (not taken back). */
+    public static function paid_here($order_id)
+    {
+        wp_cache_delete((int) $order_id, 'edd_order_meta');
+
+        return (string) edd_get_order_meta((int) $order_id, self::META_STEP, true) === self::PAID
+            && (string) edd_get_order_meta((int) $order_id, self::META_PAID_BY, true) !== '';
+    }
+
+    /** Whether money was seen on one of the order's pages: recorded once, or on its way, held or part paid as last applied. */
+    public static function money_seen($order_id)
+    {
+        if ((string) edd_get_order_meta((int) $order_id, self::META_PAID_BY, true) !== '') {
+            return true;
+        }
+        foreach (self::states((int) $order_id) as $state) {
+            if (self::has_money(['payment_status' => explode(':', (string) $state)[1] ?? ''])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1805,7 +2034,7 @@ class Orboni_EDD_Order_Sync
     {
         return in_array((string) ($session['id'] ?? ''), self::sessions($order_id), true)
             && (string) ($session['client_reference_id'] ?? '') === (string) $order_id
-            && (string) (((array) ($session['metadata'] ?? []))['edd_site'] ?? '') === Orboni_EDD_Gateway::site_key();
+            && Orboni_EDD_Gateway::is_site(((array) ($session['metadata'] ?? []))['edd_site'] ?? '');
     }
 
     /**

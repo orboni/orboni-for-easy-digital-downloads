@@ -318,7 +318,8 @@ class Orboni_EDD_Gateway
 
                     return null;
                 }
-            } elseif (($session['payment_status'] ?? '') === 'partially_paid' && self::reusable($session)) {
+            } elseif (($session['payment_status'] ?? '') === 'partially_paid' && self::reusable($session) && self::covers($order, $session)) {
+                // Asking the rest of what the order comes to now: never a page that asks less.
                 return $session['url'];
             } elseif (Orboni_EDD_Order_Sync::has_money($session)) {
                 Orboni_EDD_Order_Sync::sync($order->id, $id);
@@ -450,6 +451,22 @@ class Orboni_EDD_Gateway
             && (int) ($session['expires_at'] ?? 0) > time() + self::REUSE_MIN_SECONDS;
     }
 
+    /**
+     * The page asks what the order comes to now, in its currency: an older
+     * page, made before the buyer took the order up again with a dearer
+     * cart, asks less, and a payment on it would not pay the order.
+     *
+     * @param  Order  $order
+     * @param  array<string, mixed>  $session
+     */
+    public static function covers($order, array $session)
+    {
+        $currency = strtoupper((string) $order->currency);
+
+        return strtoupper((string) ($session['currency'] ?? '')) === $currency
+            && (int) ($session['amount_total'] ?? 0) >= self::minor((float) $order->total, $currency);
+    }
+
     /** To Orboni's payment page: its host is allowed for this one redirect. */
     private static function redirect($url)
     {
@@ -499,8 +516,9 @@ class Orboni_EDD_Gateway
                 $payment = $session !== null ? (string) ($session['payment_status'] ?? '') : '';
                 $waits = $order ? in_array($order->status, edd_recoverable_order_statuses(), true) : false;
                 // Nothing paid on it while the order knows of no money elsewhere, or only part, which the page asks the rest of.
-                if ($session !== null && self::reusable($session)
-                    && (($payment === 'unpaid' && $waits) || ($payment === 'partially_paid' && ($waits || ($order && $order->status === 'on_hold'))))) {
+                // Only while it asks what the order comes to now: an older page, made before the cart changed, may ask less.
+                if ($session !== null && $order && self::reusable($session) && self::covers($order, $session)
+                    && (($payment === 'unpaid' && $waits) || ($payment === 'partially_paid' && ($waits || $order->status === 'on_hold')))) {
                     // The cart stays as it is: the page's back link leads to the checkout.
                     self::redirect($session['url']);
                 }
@@ -620,9 +638,19 @@ class Orboni_EDD_Gateway
         }
 
         $status = $order->status;
-        if (self::$arrived && in_array($status, edd_recoverable_order_statuses(), true)) {
+        // True of every order that shows it: a payment recorded and then the order set back by the store, one the store
+        // put on hold by hand with nothing paid.
+        if (in_array($status, array_merge(edd_recoverable_order_statuses(), ['processing', 'on_hold']), true) && Orboni_EDD_Order_Sync::paid_here((int) $order->id)) {
+            $status = 'paid';
+        } elseif (self::$arrived && in_array($status, edd_recoverable_order_statuses(), true)) {
             // The order could not follow it yet; a later check does.
             $status = 'processing';
+        } elseif ($status === 'on_hold' && ! Orboni_EDD_Order_Sync::money_seen((int) $order->id)) {
+            $status = 'pending';
+        }
+        if ($status === 'pending' && Orboni_EDD_Order_Sync::money_gone((int) $order->id)) {
+            // Money that was on its way, or arrived, and then left the chain: it will not come back by itself.
+            $status = 'gone';
         }
 
         switch ($status) {
@@ -630,7 +658,13 @@ class Orboni_EDD_Gateway
                 $message = __('Your payment is on its way. The order will be confirmed as soon as the network confirms the transfer, and your receipt will be emailed to you — you can close this page.', 'orboni-for-easy-digital-downloads');
                 break;
             case 'on_hold':
-                $message = __('Your payment has arrived and the store is checking it. You will receive your receipt once the order is confirmed.', 'orboni-for-easy-digital-downloads');
+                $message = __('The store is checking the payment for this order. You will receive your receipt once the order is confirmed; if anything needs settling, the store will contact you.', 'orboni-for-easy-digital-downloads');
+                break;
+            case 'paid':
+                $message = __('Your payment for this order was received, and the store is looking at the order. If anything needs settling, the store will contact you.', 'orboni-for-easy-digital-downloads');
+                break;
+            case 'gone':
+                $message = __('A payment sent for this order did not go through: the network no longer shows it. If anything needs settling, the store will contact you.', 'orboni-for-easy-digital-downloads');
                 break;
             case 'pending':
                 $message = __('Your payment has not been seen yet. If you have sent it, this page will show it within a few minutes — refresh it later, or watch for the receipt in your email.', 'orboni-for-easy-digital-downloads');
@@ -947,9 +981,32 @@ class Orboni_EDD_Gateway
     /**
      * This store among others on the same Orboni project: in the idempotency
      * key and the session's metadata, so two stores' order 42 never meet.
+     * The home address as saved, not `home_url()`, which a language plugin
+     * (WPML's or Polylang's language folders) or a request over https
+     * changes from one request to the next: a page made in the buyer's
+     * request would read as another store's in the webhook's.
      */
     public static function site_key()
     {
+        return substr(hash('sha256', untrailingslashit((string) get_option('home'))), 0, 12);
+    }
+
+    /**
+     * The marker 1.0.6 and earlier put on their pages: a hash of
+     * `home_url()` as this request has it. Still taken as this store's, so a
+     * page open, or with money on its way, when the plugin was updated is
+     * never left behind.
+     */
+    public static function legacy_site_key()
+    {
         return substr(hash('sha256', (string) home_url()), 0, 12);
+    }
+
+    /** Whether a session's store marker is this store's: the one made now, or the one before 1.0.7. */
+    public static function is_site($marker)
+    {
+        $marker = is_string($marker) ? $marker : '';
+
+        return $marker !== '' && ($marker === self::site_key() || $marker === self::legacy_site_key());
     }
 }
